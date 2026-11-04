@@ -102,6 +102,7 @@ struct SupervisorWorkUnitProjection {
     integration_include_staged: bool,
     integration_include_unstaged: bool,
     integration_state: IntegrationInputState,
+    integration_position: Option<i64>,
     integration_apply_available: bool,
     applied_at: Option<String>,
     telemetry: Value,
@@ -158,6 +159,7 @@ struct WorkUnitSeed {
     workspace_path: Option<String>,
     integration_path: Option<String>,
     integration_state: IntegrationInputState,
+    integration_position: Option<i64>,
     context: Value,
     created_at: Option<String>,
     updated_at: Option<String>,
@@ -425,6 +427,7 @@ fn placeholder_work_unit(supervisor: &SupervisorRow, seed: &WorkUnitSeed) -> Sup
         integration_include_staged,
         integration_include_unstaged,
         integration_state: seed.integration_state.clone(),
+        integration_position: seed.integration_position,
         integration_apply_available,
         applied_at,
         telemetry: json!({ "hydrating": true }),
@@ -756,7 +759,7 @@ async fn load_work_unit_seeds(state: &AppState, supervisor: &SupervisorRow, incl
         SELECT wu.id, wu.supervisor_run_id, wu.repo_id, wu.feature_id, wu.workflow_run_id, wu.patch_id,
                wu.kind, COALESCE(json_extract(wu.context_json, '$.workflow_type'), wu.kind) AS workflow_type,
                wu.title, wu.state, wr.status AS workflow_status, wu.root_repo_path, wu.workspace_path, wu.integration_path,
-               wu.integration_state, wu.context_json, wu.created_at, wu.updated_at,
+               wu.integration_state, wu.integration_position, wu.context_json, wu.created_at, wu.updated_at,
                CASE WHEN wu.workflow_run_id IS NULL OR wr.id IS NOT NULL THEN 1 ELSE 0 END AS workflow_exists
         FROM supervisor_work_units wu
         LEFT JOIN workflow_runs wr ON wr.id = wu.workflow_run_id
@@ -820,6 +823,7 @@ async fn load_work_unit_seeds(state: &AppState, supervisor: &SupervisorRow, incl
             workspace_path: row.get("workspace_path"),
             integration_path: row.get("integration_path"),
             integration_state,
+            integration_position: row.get("integration_position"),
             context: parse_json(row.get::<String, _>("context_json")),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),

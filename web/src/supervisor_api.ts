@@ -547,6 +547,7 @@ export type SupervisorWorkUnitProjection = {
   integration_include_staged: boolean;
   integration_include_unstaged: boolean;
   integration_state: IntegrationInputState;
+  integration_position?: number | null;
   integration_apply_available: boolean;
   applied_at?: string | null;
   queue_position?: number | null;
@@ -810,6 +811,7 @@ export type SupervisorActionRequest =
   | { action: 'enqueue_feature'; planner_id: string; feature_id: string }
   | { action: 'dequeue_feature'; planner_id: string; feature_id: string }
   | { action: 'reorder_feature_pool'; feature_ids: string[] }
+  | { action: 'reorder_integration_inputs'; work_unit_ids: string[] }
   | { action: 'refine_feature'; feature_id: string; workflow_template_id?: string | null }
   | { action: 'pause_feature_pool' }
   | { action: 'resume_feature_pool' }

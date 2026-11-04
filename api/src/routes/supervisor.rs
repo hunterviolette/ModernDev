@@ -96,6 +96,7 @@ async fn supervisor_action(
         SupervisorActionRequest::EnqueueFeature { planner_id, feature_id } => supervisor::enqueue_supervisor_feature(&state, supervisor_id, planner_id, feature_id).await,
         SupervisorActionRequest::DequeueFeature { planner_id, feature_id } => supervisor::dequeue_supervisor_feature(&state, supervisor_id, planner_id, feature_id).await,
         SupervisorActionRequest::ReorderFeaturePool { feature_ids } => supervisor::reorder_supervisor_feature_pool(&state, supervisor_id, feature_ids).await,
+        SupervisorActionRequest::ReorderIntegrationInputs { work_unit_ids } => supervisor::reorder_supervisor_integration_inputs(&state, supervisor_id, work_unit_ids).await,
         SupervisorActionRequest::RefineFeature { feature_id, workflow_template_id } => supervisor::refine_supervisor_feature(
             &state,
             supervisor_id,

@@ -1114,6 +1114,76 @@ pub async fn dequeue_supervisor_feature(
     }))
 }
 
+pub async fn reorder_supervisor_integration_inputs(
+    state: &AppState,
+    id: Uuid,
+    work_unit_ids: Vec<String>,
+) -> Result<Value> {
+    let mut run = load_supervisor_run(state, id).await?;
+    let mut seen = HashSet::<String>::new();
+    let ordered_ids = work_unit_ids
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .collect::<Vec<_>>();
+
+    if ordered_ids.iter().any(|value| value.is_empty() || !seen.insert(value.clone())) {
+        return Err(anyhow!("integration input order contains empty or duplicate work unit IDs"));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id
+        FROM supervisor_work_units
+        WHERE supervisor_run_id = ?
+          AND kind IN ('feature', 'manual')
+          AND integration_state IN ('included', 'skipped')
+          AND archived_at IS NULL
+        "#,
+    )
+    .bind(id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let existing_ids = rows
+        .into_iter()
+        .map(|row| row.get::<String, _>("id"))
+        .collect::<HashSet<_>>();
+
+    if existing_ids != seen {
+        return Err(anyhow!("integration input order must contain every included or skipped input exactly once"));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    for (position, work_unit_id) in ordered_ids.iter().enumerate() {
+        sqlx::query(
+            r#"
+            UPDATE supervisor_work_units
+            SET integration_position = ?, updated_at = ?
+            WHERE supervisor_run_id = ? AND id = ?
+            "#,
+        )
+        .bind(position as i64)
+        .bind(&now)
+        .bind(id.to_string())
+        .bind(work_unit_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    invalidate_supervisor_integration(state, &mut run).await?;
+    let run = load_supervisor_run(state, id).await?;
+    publish_supervisor_snapshot(state, &run, "supervisor_snapshot", "integration inputs reordered").await?;
+
+    Ok(json!({
+        "ok": true,
+        "action": "reorder_integration_inputs",
+        "work_unit_ids": ordered_ids,
+        "supervisor_run": run
+    }))
+}
+
 pub async fn reorder_supervisor_feature_pool(
     state: &AppState,
     id: Uuid,
@@ -1128,6 +1198,7 @@ pub async fn reorder_supervisor_feature_pool(
         .collect::<Vec<_>>();
 
     let now = Utc::now().to_rfc3339();
+    let mut tx = state.db.begin().await?;
     for (index, feature_id) in feature_ids.iter().enumerate() {
         sqlx::query(
             r#"
@@ -1144,15 +1215,18 @@ pub async fn reorder_supervisor_feature_pool(
         .bind(&now)
         .bind(run.id.to_string())
         .bind(feature_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
+    let run = load_supervisor_run(state, id).await?;
+    publish_supervisor_snapshot(state, &run, "supervisor_snapshot", "feature pool reordered").await?;
 
     Ok(json!({
         "ok": true,
         "action": "reorder_feature_pool",
         "feature_ids": feature_ids,
-        "supervisor_run": load_supervisor_run(state, id).await?
+        "supervisor_run": run
     }))
 }
 
@@ -3133,6 +3207,30 @@ pub async fn stage_supervisor_work_unit(state: &AppState, id: Uuid, work_unit_id
     .execute(&state.db)
     .await?;
 
+    if integration_state == IntegrationInputState::Included {
+        sqlx::query(
+            r#"
+            UPDATE supervisor_work_units
+            SET integration_position = (
+                SELECT COALESCE(MAX(integration_position), -1) + 1
+                FROM supervisor_work_units
+                WHERE supervisor_run_id = ?
+                  AND integration_state IN ('included', 'skipped')
+                  AND id != ?
+            )
+            WHERE id = ?
+              AND supervisor_run_id = ?
+              AND integration_position IS NULL
+            "#,
+        )
+        .bind(id.to_string())
+        .bind(&work_unit_id)
+        .bind(&work_unit_id)
+        .bind(id.to_string())
+        .execute(&state.db)
+        .await?;
+    }
+
     publish_supervisor_work_unit_patch(
         state,
         id,
@@ -3591,7 +3689,7 @@ pub async fn load_supervisor_integration_inputs(state: &AppState, supervisor_id:
           AND archived_at IS NULL
           AND state NOT IN ('cancelled', 'archived')
           AND TRIM(COALESCE(workspace_path, '')) != ''
-        ORDER BY COALESCE(queue_position, 9223372036854775807) ASC, updated_at ASC
+        ORDER BY COALESCE(integration_position, 9223372036854775807) ASC, updated_at ASC, id ASC
         "#,
     )
     .bind(supervisor_id.to_string())

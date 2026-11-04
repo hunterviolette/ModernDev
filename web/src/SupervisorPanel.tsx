@@ -87,6 +87,8 @@ function pendingSupervisorActionLabel(pending: PendingSupervisorAction): string 
       return 'Unqueuing feature';
     case 'reorder_feature_pool':
       return 'Reordering feature queue';
+    case 'reorder_integration_inputs':
+      return 'Reordering integration inputs';
     case 'refine_feature':
       return 'Starting refinement';
     case 'pause_feature_pool':
@@ -1681,15 +1683,71 @@ function IntegrationReadinessProgress({ model }: { model: ReturnType<typeof inte
 function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onActionComplete?: () => void; expanded?: boolean }) {
   const [opened, setOpened] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [reorderBusy, setReorderBusy] = useState(false);
+  const [draftIntegrationOrder, setDraftIntegrationOrder] = useState<{ baseline: string[]; ids: string[]; saved: boolean } | null>(null);
   const [bulkError, setBulkError] = useState<string | null>(null);
   const pendingActions = usePendingSupervisorActions(props.supervisor.id);
   const model = integrationReadinessModel(props.supervisor);
   const inputs = [...model.features, ...model.manual];
   const includedInputs = inputs.filter((unit) => workUnitIsIntegrationInput(unit) && !integrationInputIsSkipped(unit));
   const skippedInputs = inputs.filter(integrationInputIsSkipped);
-  const actionsBusy = bulkBusy || pendingActions.some((pending) =>
-    ['skip_integration_input', 'unskip_integration_input', 'stage_work_unit'].includes(pending.action));
+  const persistedInputs = inputs
+    .filter(workUnitIsIntegrationInput)
+    .sort((a, b) =>
+      (a.integration_position ?? Number.MAX_SAFE_INTEGER) - (b.integration_position ?? Number.MAX_SAFE_INTEGER)
+      || (a.created_at ?? '').localeCompare(b.created_at ?? '')
+      || a.id.localeCompare(b.id));
+  const persistedIds = persistedInputs.map((unit) => unit.id);
+  const draftIds = draftIntegrationOrder?.ids ?? persistedIds;
+  const inputById = new Map(persistedInputs.map((unit) => [unit.id, unit]));
+  const orderedInputs = [...draftIds.map((id) => inputById.get(id)).filter((unit): unit is SupervisorWorkUnitProjection => Boolean(unit)),
+    ...persistedInputs.filter((unit) => !draftIds.includes(unit.id))];
+  const integrationOrderDirty = Boolean(draftIntegrationOrder && !draftIntegrationOrder.saved
+    && draftIntegrationOrder.ids.join('|') !== draftIntegrationOrder.baseline.join('|'));
+  const integrationOrderConflict = Boolean(draftIntegrationOrder && !draftIntegrationOrder.saved
+    && draftIntegrationOrder.baseline.join('|') !== persistedIds.join('|'));
 
+  useEffect(() => {
+    if (draftIntegrationOrder?.saved && draftIntegrationOrder.ids.join('|') === persistedIds.join('|')) {
+      setDraftIntegrationOrder(null);
+    }
+  }, [draftIntegrationOrder, persistedIds.join('|')]);
+
+  const actionsBusy = bulkBusy || pendingActions.some((pending) =>
+    ['skip_integration_input', 'unskip_integration_input', 'stage_work_unit', 'reorder_integration_inputs'].includes(pending.action)) || reorderBusy;
+
+  function moveIntegrationInput(workUnitId: string, direction: -1 | 1) {
+    if (actionsBusy || draftIntegrationOrder?.saved) return;
+    setDraftIntegrationOrder((current) => {
+      const ids = [...(current?.ids ?? persistedIds)];
+      const index = ids.indexOf(workUnitId);
+      const target = index + direction;
+      if (index < 0 || target < 0 || target >= ids.length) return current;
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      return { baseline: current?.baseline ?? persistedIds, ids, saved: false };
+    });
+  }
+
+  async function saveIntegrationOrder() {
+    if (!draftIntegrationOrder || !integrationOrderDirty || actionsBusy) return;
+    if (integrationOrderConflict) {
+      setBulkError('Integration inputs changed in another session. Discard the draft and reorder again.');
+      return;
+    }
+    setReorderBusy(true);
+    setBulkError(null);
+    try {
+      await runSupervisorAction(props.supervisor.id, {
+        action: 'reorder_integration_inputs',
+        work_unit_ids: draftIntegrationOrder.ids,
+      });
+      setDraftIntegrationOrder((current) => current ? { ...current, saved: true } : null);
+    } catch (error) {
+      setBulkError(error instanceof Error ? error.message : 'Could not save integration input order');
+    } finally {
+      setReorderBusy(false);
+    }
+  }
 
   async function skipFeature(unit: SupervisorWorkUnitProjection) {
     if (!unit.feature_id) return;
@@ -1770,6 +1828,8 @@ function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onAc
     const canUnskip = skipped;
     const pendingAction = pendingActions.find((pending) => pending.work_unit_id === unit.id && ['skip_integration_input', 'unskip_integration_input', 'stage_work_unit'].includes(pending.action)) ?? null;
     const busy = pendingAction !== null;
+    const integrationIndex = orderedInputs.findIndex((input) => input.id === unit.id);
+
     return (
       <Paper
         key={`${bucket}-${unit.id}`}
@@ -1819,6 +1879,29 @@ function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onAc
                   event.currentTarget.checked,
                 )}
               />
+            </Group>
+          </Stack>
+          <Stack gap={4} align="center">
+            <Badge size="sm" variant="light" color="blue">#{integrationIndex + 1}</Badge>
+            <Group gap={4} wrap="nowrap">
+              <Button
+                size="compact-xs"
+                variant="default"
+                aria-label={`Move ${unit.title} earlier`}
+                disabled={actionsBusy || draftIntegrationOrder?.saved || integrationIndex <= 0}
+                onClick={() => moveIntegrationInput(unit.id, -1)}
+              >
+                ↑
+              </Button>
+              <Button
+                size="compact-xs"
+                variant="default"
+                aria-label={`Move ${unit.title} later`}
+                disabled={actionsBusy || draftIntegrationOrder?.saved || integrationIndex < 0 || integrationIndex >= orderedInputs.length - 1}
+                onClick={() => moveIntegrationInput(unit.id, 1)}
+              >
+                ↓
+              </Button>
             </Group>
           </Stack>
           {manual && canUnskip ? (
@@ -1884,7 +1967,11 @@ function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onAc
 
       <Modal
         opened={opened}
-        onClose={() => setOpened(false)}
+        onClose={() => {
+          if (integrationOrderDirty && !window.confirm('Discard unsaved integration order?')) return;
+          setDraftIntegrationOrder(null);
+          setOpened(false);
+        }}
         title="Integration input readiness"
         size="calc(100vw - 48px)"
         centered
@@ -1907,6 +1994,13 @@ function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onAc
             <Button size="compact-xs" variant="default" disabled={actionsBusy || !inputs.some((u) => !integrationInputIsSkipped(u) && u.has_unstaged_changes && !u.integration_include_unstaged)} onClick={() => void bulkUpdate('unstaged_on')}>Include all unstaged</Button>
             <Button size="compact-xs" variant="default" disabled={actionsBusy || !inputs.some((u) => !integrationInputIsSkipped(u) && u.has_unstaged_changes && u.integration_include_unstaged)} onClick={() => void bulkUpdate('unstaged_off')}>Exclude all unstaged</Button>
           </Group>
+          <Group gap="xs" justify="flex-end">
+            {integrationOrderDirty ? <Badge color="yellow" variant="light">Unsaved order</Badge> : null}
+            {draftIntegrationOrder?.saved ? <Badge color="green" variant="light">Order saved</Badge> : null}
+            <Button size="xs" variant="default" disabled={!draftIntegrationOrder || reorderBusy} onClick={() => setDraftIntegrationOrder(null)}>Discard order</Button>
+            <Button size="xs" loading={reorderBusy} disabled={!integrationOrderDirty || actionsBusy || integrationOrderConflict} onClick={() => void saveIntegrationOrder()}>Save order</Button>
+          </Group>
+          {integrationOrderConflict ? <Alert color="yellow">Integration order changed remotely. Discard the draft to load the current order.</Alert> : null}
           {bulkError ? <Alert color="red" title="Bulk update incomplete">{bulkError}</Alert> : null}
 
           <Stack gap="sm" style={{ minWidth: 0, width: '100%' }}>
@@ -1914,7 +2008,7 @@ function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onAc
               <Group gap="xs" wrap="wrap">
                 <Text fw={800} size="sm">Integration inputs ({model.relevantTotal + model.skippedTotal})</Text>
               </Group>
-              <Text size="xs" c="dimmed">Manage integration inputs</Text>
+              <Text size="xs" c="dimmed">Patches apply sequentially in the displayed order. Use ↑ and ↓ to change precedence.</Text>
             </Group>
             <ScrollArea.Autosize mah="calc(100dvh - 300px)" type="auto" offsetScrollbars style={{ width: '100%', minWidth: 0 }}>
               <Box
@@ -1928,10 +2022,15 @@ function IntegrationReadinessBar(props: { supervisor: SupervisorProjection; onAc
                   minWidth: 0,
                 }}
               >
-                {model.includedFeatures.map((unit) => inputRow(unit, ['blocked', 'failed'].includes(normalize(unit.state)) ? 'blocked_feature' : integrationInputIsReady(unit) ? 'ready_feature' : 'pending_feature'))}
-                {model.includedManualStaged.map((unit) => inputRow(unit, 'staged_manual'))}
-                {model.skippedFeatures.map((unit) => inputRow(unit, 'skipped_feature'))}
-                {model.skippedManualStaged.map((unit) => inputRow(unit, 'skipped_manual'))}
+                {orderedInputs.map((unit) => {
+                  const manual = (unit.workflow_type ?? unit.kind) === 'manual';
+                  const skipped = integrationInputIsSkipped(unit);
+                  return inputRow(unit, manual
+                    ? skipped ? 'skipped_manual' : 'staged_manual'
+                    : skipped ? 'skipped_feature'
+                    : ['blocked', 'failed'].includes(normalize(unit.state)) ? 'blocked_feature'
+                    : integrationInputIsReady(unit) ? 'ready_feature' : 'pending_feature');
+                })}
                 {model.stagedFeatures.length === 0 && model.manualStaged.length === 0 ? (
                   <Text size="sm" c="dimmed" ta="center" py="md" style={{ gridColumn: '1 / -1' }}>No inputs are currently staged for integration.</Text>
                 ) : null}
@@ -2672,6 +2771,7 @@ function FeatureQueueModal(props: {
   const supervisorId = supervisor?.id ?? null;
   const [queue, setQueue] = useState<SupervisorQueueProjection | null>(null);
   const [queuedFeatures, setQueuedFeatures] = useState<SupervisorQueuedFeature[]>([]);
+  const [featureOrderDraft, setFeatureOrderDraft] = useState<string[] | null>(null);
   const [queueLoading, setQueueLoading] = useState(false);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [plannerOptions, setPlannerOptions] = useState<PlannerWorkspace[]>([]);
@@ -2735,7 +2835,9 @@ function FeatureQueueModal(props: {
     };
   }, [props.opened, supervisorId]);
 
-  const selectedIds = queuedFeatures.map((item) => item.feature_id);
+  const persistedFeatureIds = queuedFeatures.map((item) => item.feature_id);
+  const selectedIds = featureOrderDraft ?? persistedFeatureIds;
+  const featureOrderDirty = featureOrderDraft !== null && selectedIds.join('|') !== persistedFeatureIds.join('|');
   const selectedSet = new Set(selectedIds);
   const rawItems = queue?.items ?? [];
   const items = useMemo(() => {
@@ -2764,7 +2866,7 @@ function FeatureQueueModal(props: {
   }
 
   async function persistQueueSelection(nextQueuedFeatures: SupervisorQueuedFeature[]) {
-    if (!supervisor) return;
+    if (!supervisor || featureOrderDirty) return;
 
     const previousQueuedFeatures = queuedFeaturesRef.current;
     const uniqueQueuedFeatures = nextQueuedFeatures.filter(
@@ -2870,16 +2972,35 @@ function FeatureQueueModal(props: {
   }
 
   function moveQueuedFeature(featureId: string, direction: -1 | 1) {
-    const currentQueuedFeatures = queuedFeaturesRef.current;
-    const index = currentQueuedFeatures.findIndex((item) => item.feature_id === featureId);
-    const nextIndex = index + direction;
-    if (index < 0 || nextIndex < 0 || nextIndex >= currentQueuedFeatures.length) return;
-    const next = [...currentQueuedFeatures];
-    const current = next[index];
-    next[index] = next[nextIndex];
-    next[nextIndex] = current;
-    updateQueuedFeatures(next);
-    void persistQueueSelection(next);
+    if (queueLoading) return;
+    setFeatureOrderDraft((current) => {
+      const next = [...(current ?? queuedFeaturesRef.current.map((item) => item.feature_id))];
+      const index = next.indexOf(featureId);
+      const nextIndex = index + direction;
+      if (index < 0 || nextIndex < 0 || nextIndex >= next.length) return current;
+      [next[index], next[nextIndex]] = [next[nextIndex], next[index]];
+      return next;
+    });
+  }
+
+  async function saveFeatureOrder() {
+    if (!supervisor || !featureOrderDraft || !featureOrderDirty || queueLoading) return;
+    setQueueLoading(true);
+    setQueueError(null);
+    try {
+      await runSupervisorAction(supervisor.id, {
+        action: 'reorder_feature_pool',
+        feature_ids: featureOrderDraft,
+      });
+      const next = await getSupervisorQueue(supervisor.id);
+      setQueue(next);
+      updateQueuedFeatures(next.queued_features ?? []);
+      setFeatureOrderDraft(null);
+    } catch (error) {
+      setQueueError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setQueueLoading(false);
+    }
   }
 
   async function confirmDequeue() {
@@ -2939,7 +3060,7 @@ function FeatureQueueModal(props: {
                         size="compact-xs"
                         variant={checked ? 'light' : 'filled'}
                         color={checked ? 'red' : 'blue'}
-                        disabled={!canToggle}
+                        disabled={!canToggle || featureOrderDirty || queueLoading}
                         onClick={() => setFeatureChecked(item.feature_id, !checked)}
                         style={{ width: 76, minWidth: 76, flexShrink: 0 }}
                       >
@@ -2975,8 +3096,11 @@ function FeatureQueueModal(props: {
           </Stack>
         </ScrollArea>
         <Group justify="flex-end" gap="xs">
-          <Button size="xs" variant="default" onClick={props.onClose}>Cancel</Button>
-          <Button size="xs" onClick={() => void applyQueue()} disabled={!supervisor || queueLoading}>Done</Button>
+          {featureOrderDirty ? <Badge color="yellow" variant="light">Unsaved order</Badge> : null}
+          <Button size="xs" variant="default" disabled={!featureOrderDraft || queueLoading} onClick={() => setFeatureOrderDraft(null)}>Discard order</Button>
+          <Button size="xs" loading={queueLoading} disabled={!featureOrderDirty || queueLoading} onClick={() => void saveFeatureOrder()}>Save order</Button>
+          <Button size="xs" variant="default" onClick={() => { setFeatureOrderDraft(null); props.onClose(); }}>Cancel</Button>
+          <Button size="xs" onClick={() => void applyQueue()} disabled={!supervisor || queueLoading || featureOrderDirty}>Done</Button>
         </Group>
       </Stack>
     </Modal>

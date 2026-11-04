@@ -310,6 +310,7 @@ pub enum SupervisorActionRequest {
     EnqueueFeature { planner_id: String, feature_id: String },
     DequeueFeature { planner_id: String, feature_id: String },
     ReorderFeaturePool { feature_ids: Vec<String> },
+    ReorderIntegrationInputs { work_unit_ids: Vec<String> },
     RefineFeature {
         feature_id: String,
         #[serde(default)]
@@ -355,6 +356,7 @@ impl SupervisorActionRequest {
             Self::EnqueueFeature { .. } => "enqueue_feature",
             Self::DequeueFeature { .. } => "dequeue_feature",
             Self::ReorderFeaturePool { .. } => "reorder_feature_pool",
+            Self::ReorderIntegrationInputs { .. } => "reorder_integration_inputs",
             Self::RefineFeature { .. } => "refine_feature",
             Self::PauseFeaturePool => "pause_feature_pool",
             Self::ResumeFeaturePool => "resume_feature_pool",

@@ -396,6 +396,7 @@ pub async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
             archived_reason TEXT,
             priority INTEGER NOT NULL DEFAULT 0,
             queue_position INTEGER,
+            integration_position INTEGER,
             blocked_reason TEXT,
             waiting_user_input_json TEXT NOT NULL DEFAULT '{}',
             context_json TEXT NOT NULL DEFAULT '{}',
@@ -507,6 +508,30 @@ pub async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
     ensure_column(db, "supervisor_work_units", "workspace_path", "TEXT").await?;
     ensure_column(db, "supervisor_work_units", "shard_id", "TEXT").await?;
     ensure_column(db, "supervisor_work_units", "integration_state", "TEXT").await?;
+    ensure_column(db, "supervisor_work_units", "integration_position", "INTEGER").await?;
+    sqlx::query(
+        r#"
+        WITH ranked AS (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY supervisor_run_id
+                ORDER BY COALESCE(queue_position, 9223372036854775807), updated_at, id
+            ) - 1 AS position
+            FROM supervisor_work_units
+            WHERE integration_state IN ('included', 'skipped')
+              AND archived_at IS NULL
+              AND kind IN ('feature', 'manual')
+        )
+        UPDATE supervisor_work_units
+        SET integration_position = (
+            SELECT position FROM ranked WHERE ranked.id = supervisor_work_units.id
+        )
+        WHERE integration_position IS NULL
+          AND id IN (SELECT id FROM ranked)
+        "#,
+    )
+    .execute(db)
+    .await?;
+
     ensure_column(db, "supervisor_work_units", "archived_at", "TEXT").await?;
     ensure_column(db, "supervisor_work_units", "archived_reason", "TEXT").await?;
 
