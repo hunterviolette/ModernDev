@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Badge, Box, Button, Checkbox, Code, Collapse, Divider, Grid, Group, HoverCard, Loader, Modal, Paper, Progress, ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core';
 import { getImpactDetail, getImpactEvents, getImpactInference, getInferenceInputs, getWorkflowImpact, type ImpactDetail, type ImpactEffect, type ImpactEvent, type ImpactInferenceRecord, type ImpactInvocation, type InferenceInputRecord, type WorkflowImpact } from './api';
 import { DiffTree, type DiffTreeFile } from './DiffTree';
-import { getWorkflowReviewStatus, type ReviewStatusResponse, type ReviewStatusFileEntry } from './api';
+import { getWorkflowArchive, reconstructWorkflowArchive, getWorkflowReviewStatus, type WorkflowArchive, type WorkflowArchiveReconstruction, type ReviewStatusResponse, type ReviewStatusFileEntry } from './api';
 
 const { ImpactFileExplorer } = (() => {
 type Line = { sign: '+' | '-' | ' '; value: string };
@@ -298,7 +298,7 @@ function InferenceInputsView({ runId }: { runId: string }) {
     {error && <Text size="xs" c="red">{error}</Text>}
     <ScrollArea.Autosize mah={480} type="auto" offsetScrollbars>
       <Table striped highlightOnHover verticalSpacing="sm" miw={1000}>
-        <Table.Thead><Table.Tr><Table.Th>Time</Table.Th><Table.Th>Session</Table.Th><Table.Th>Stage</Table.Th><Table.Th>Origin</Table.Th><Table.Th>Source</Table.Th><Table.Th>Input text</Table.Th></Table.Tr></Table.Thead>
+        <Table.Thead><Table.Tr><Table.Th>Time</Table.Th><Table.Th>Session</Table.Th><Table.Th>Stage</Table.Th><Table.Th>Status</Table.Th><Table.Th>Origin</Table.Th><Table.Th>Source</Table.Th><Table.Th>Input text</Table.Th></Table.Tr></Table.Thead>
         <Table.Tbody>{rows.map(item => {
           const expanded = expandedInputs.includes(item.id);
           const content = expanded || item.content.length <= 450 ? item.content : `${item.content.slice(0, 450)}…`;
@@ -306,6 +306,7 @@ function InferenceInputsView({ runId }: { runId: string }) {
             <Table.Td style={{ verticalAlign: 'top', whiteSpace: 'nowrap' }}><Text size="xs">{new Date(item.created_at).toLocaleString()}</Text></Table.Td>
             <Table.Td style={{ verticalAlign: 'top' }}><Text size="xs" fw={600}>Session {item.session_id.slice(0, 12)}</Text><Text size="xs" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{item.session_id}</Text></Table.Td>
             <Table.Td style={{ verticalAlign: 'top' }}><Text size="xs">{item.stage_type}</Text><Text size="xs" c="dimmed">{item.step_id}</Text></Table.Td>
+            <Table.Td style={{ verticalAlign: 'top' }}><Badge size="xs" color={item.invocation_status === 'failed' ? 'red' : 'teal'} title={item.invocation_error || undefined}>{item.invocation_status === 'failed' ? 'Error' : item.invocation_status}</Badge>{item.invocation_error && <Text size="xs" c="red" style={{ overflowWrap: 'anywhere' }}>{item.invocation_error}</Text>}</Table.Td>
             <Table.Td style={{ verticalAlign: 'top' }}><Badge size="xs" variant="light" color={item.input_origin === 'user_custom' ? 'blue' : 'gray'}>{item.input_origin.replace(/_/g, ' ')}</Badge></Table.Td>
             <Table.Td style={{ verticalAlign: 'top' }}><Text size="xs">{item.label}</Text><Text size="xs" c="dimmed">{item.input_source}</Text></Table.Td>
             <Table.Td style={{ minWidth: 300, maxWidth: 650, verticalAlign: 'top' }}><Text size="xs" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{content}</Text>{item.content.length > 450 && <Button size="compact-xs" variant="subtle" onClick={() => setExpandedInputs(current => expanded ? current.filter(id => id !== item.id) : [...current, item.id])}>{expanded ? 'Show less' : 'Show full input'}</Button>}</Table.Td>
@@ -619,18 +620,87 @@ function ImpactExecutionSummary({ data, runtime, cost, onHistory }: { data: Work
   </Paper>;
 }
 
+function ArchiveDiff({ archive }: { archive: WorkflowArchive }) {
+  const [selected, setSelected] = useState<'final' | 'initial' | 'index' | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [checkpoint, setCheckpoint] = useState('final');
+  const [result, setResult] = useState<WorkflowArchiveReconstruction | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { summary, usage } = archive.final_state;
+  const patchBytes = (kind: 'final' | 'initial' | 'index') => Uint8Array.from(atob(kind === 'final' ? archive.final_state.final_patch_base64 : kind === 'index' ? archive.final_state.index_patch_base64 : archive.baseline.initial_patch_base64), c => c.charCodeAt(0));
+  function download(kind: 'final' | 'initial' | 'index') {
+    const url = URL.createObjectURL(new Blob([patchBytes(kind).buffer as ArrayBuffer], { type: 'application/octet-stream' }));
+    const link = document.createElement('a'); link.href = url; link.download = `${archive.run_id}-${kind}.patch`; link.click(); URL.revokeObjectURL(url);
+  }
+  async function reconstruct() {
+    setRestoring(true); setError(null); setResult(null);
+    try {
+      const attemptId = checkpoint === 'final' || checkpoint === 'direct' ? undefined : checkpoint;
+      const reconstructed = await reconstructWorkflowArchive(archive.run_id, attemptId, checkpoint === 'direct');
+      setResult(reconstructed);
+    }
+    catch (e) { setError(String(e)); }
+    finally { setRestoring(false); }
+  }
+  const tokens = (count: number, estimated: boolean, incomplete: boolean) => `${count.toLocaleString()}${estimated ? ' (estimated in part)' : ''}${incomplete ? ' (incomplete)' : ''}`;
+  return <Paper withBorder radius="md" p="lg"><Stack gap="sm">
+    <Group justify="space-between"><Text fw={700}>Archived repository diff</Text><Badge color="gray">Read-only</Badge></Group>
+    <Text size="xs" c="dimmed">{archive.archived_at} · {archive.archived_reason} · Original status: {archive.final_state.original_status}</Text>
+    <SimpleGrid cols={3}>
+      <DiffMetric label="Files changed" value={summary.files.toLocaleString()} />
+      <DiffMetric label="Lines added" value={`+${summary.additions.toLocaleString()}`} color="teal" />
+      <DiffMetric label="Lines removed" value={`−${summary.deletions.toLocaleString()}`} color="red" />
+    </SimpleGrid>
+    {summary.binary_files > 0 && <Text size="xs" c="dimmed">{summary.binary_files} binary files (no line counts).</Text>}
+    <Text size="xs">Total tokens: {tokens(usage.input_tokens + usage.output_tokens, usage.input_tokens_estimated || usage.output_tokens_estimated, usage.input_tokens_incomplete || usage.output_tokens_incomplete)} · Input: {tokens(usage.input_tokens, usage.input_tokens_estimated, usage.input_tokens_incomplete)} · Output: {tokens(usage.output_tokens, usage.output_tokens_estimated, usage.output_tokens_incomplete)}</Text>
+    <Text size="xs" c="dimmed">Base: {archive.baseline.base_ref}</Text><Code block>{archive.baseline.base_commit}</Code>
+    {archive.final_state.replay_attempt_ids == null ? (
+      <Text size="xs" c="dimmed">Legacy archive: final diff reconstruction only. Intermediate changeset deltas were not captured.</Text>
+    ) : (
+      <Text size="xs" c="dimmed">
+        {archive.final_state.replay_attempt_ids.length} recorded changeset checkpoints
+        {archive.final_state.unrecorded_attempts ? ` · ${archive.final_state.unrecorded_attempts} attempts without replay data` : ''}
+        {archive.final_state.residual_patch_base64 ? ' · final residual delta recorded' : ''}
+      </Text>
+    )}
+    <Select
+      label="Reconstruction point"
+      value={checkpoint}
+      disabled={restoring}
+      allowDeselect={false}
+      onChange={value => { setCheckpoint(value ?? 'final'); setResult(null); setError(null); }}
+      data={[
+        { value: 'final', label: archive.final_state.replay_attempt_ids == null ? 'Final state' : 'Final state (replay)' },
+        { value: 'direct', label: 'Final state (cumulative diff)' },
+        { value: 'initial', label: 'Initial workflow state' },
+        ...(archive.final_state.replay_attempt_ids ?? []).map((id, index) => ({ value: id, label: `After changeset ${index + 1} · ${id.slice(0, 8)}` })),
+      ]}
+    />
+    <ScrollArea.Autosize mah={260}><Table striped><Table.Thead><Table.Tr><Table.Th>File</Table.Th><Table.Th>Added</Table.Th><Table.Th>Removed</Table.Th></Table.Tr></Table.Thead><Table.Tbody>{summary.entries.map(file => <Table.Tr key={file.path}><Table.Td>{file.path}</Table.Td><Table.Td>{file.additions ?? 'Binary'}</Table.Td><Table.Td>{file.deletions ?? 'Binary'}</Table.Td></Table.Tr>)}</Table.Tbody></Table></ScrollArea.Autosize>
+    <Group gap="xs"><Button size="xs" variant="light" onClick={() => setSelected('final')}>View final diff</Button><Button size="xs" variant="subtle" onClick={() => setSelected('initial')}>Initial diff</Button><Button size="xs" variant="subtle" onClick={() => setSelected('index')}>Index diff</Button><Button size="xs" loading={restoring} onClick={() => void reconstruct()}>Reconstruct as manual workflow</Button></Group>
+    {result && <Alert color="teal" title="Manual workflow reconstructed"><Stack gap={4}><Text size="sm" fw={600}>{result.title}</Text><Text size="xs">Available in the supervisor's Manual pool. The workflow is ready to start.</Text><Text size="xs" c="dimmed">Workflow ID: {result.workflow_run_id}</Text><Text size="xs" c="dimmed">Workspace: {result.workspace_path}</Text></Stack></Alert>}{error && <Alert color="red">{error}</Alert>}
+    <Modal opened={selected !== null} onClose={() => setSelected(null)} title={`${selected ?? ''} archive patch`} size="xl">
+      {selected && <Stack><Button size="xs" variant="light" onClick={() => download(selected)}>Download exact patch</Button><ScrollArea.Autosize mah="65vh"><Code block>{new TextDecoder().decode(patchBytes(selected)) || 'No changes'}</Code></ScrollArea.Autosize></Stack>}
+    </Modal>
+  </Stack></Paper>;
+}
+
 function ImpactStageFlow({ runId, data, onInspect }: Props) {
   const [events, setEvents] = useState<ImpactEvent[]>([]);
   const [reviewStatus, setReviewStatus] = useState<ReviewStatusResponse | null>(null);
   const [reviewError, setReviewError] = useState(false);
+  const [archive, setArchive] = useState<WorkflowArchive | null>(null);
   useEffect(() => {
     let cancelled = false;
-    setReviewStatus(null);
+    setReviewStatus(null); setArchive(null);
     setReviewError(false);
-    getWorkflowReviewStatus(runId).then(status => {
-      if (!cancelled) setReviewStatus(status);
+    getWorkflowArchive(runId).then(value => {
+      if (!cancelled) setArchive(value);
     }).catch(() => {
-      if (!cancelled) setReviewError(true);
+      if (cancelled) return;
+      getWorkflowReviewStatus(runId).then(status => {
+        if (!cancelled) setReviewStatus(status);
+      }).catch(() => { if (!cancelled) setReviewError(true); });
     });
     return () => { cancelled = true; };
   }, [runId, data.stage_executions, data.capability_activations]);
@@ -732,7 +802,7 @@ function ImpactStageFlow({ runId, data, onInspect }: Props) {
   }, [inference]);
   return <Stack gap="md">
     <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md" verticalSpacing="md">
-      <ImpactRepositoryDiff summaries={diffSummaries} reviewError={reviewError} />
+      {archive ? <ArchiveDiff key={archive.run_id} archive={archive} /> : <ImpactRepositoryDiff summaries={diffSummaries} reviewError={reviewError} />}
       <ImpactExecutionSummary data={data} runtime={runtime} cost={cost} onHistory={() => onInspect('history')} />
     </SimpleGrid>
     <Paper withBorder radius="md" p="lg"><Stack gap="md">

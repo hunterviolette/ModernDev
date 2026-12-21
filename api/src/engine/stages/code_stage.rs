@@ -119,6 +119,7 @@ fn prepare_code_state(
         },
         InferenceStageHooks {
             empty_user_input_default: STAGE.inference_default_user_input().map(str::to_string),
+            ..Default::default()
         },
     )?;
 

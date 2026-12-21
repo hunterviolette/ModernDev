@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
@@ -12,7 +12,7 @@ use crate::{
     app_state::AppState,
     engine::{
         self,
-        capabilities::inference::{api::openai, session},
+        capabilities::inference::{api, session, ApiConfig},
     },
 };
 
@@ -31,7 +31,7 @@ struct InferenceSessionsResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct OpenAiModelsResponse {
+struct ProviderModelsResponse {
     ok: bool,
     models: Vec<String>,
 }
@@ -55,16 +55,28 @@ pub fn router() -> Router<AppState> {
         .route("/api/inference-sessions", get(list_inference_sessions))
         .route("/api/inference-sessions/select", post(select_inference_session))
         .route("/api/inference-sessions/archive", post(archive_inference_session))
-        .route("/api/inference-providers/openai/models", get(list_openai_models))
+        .route("/api/inference-providers/:provider/models", get(list_provider_models))
 }
 
-async fn list_openai_models(
-) -> Result<Json<OpenAiModelsResponse>, (axum::http::StatusCode, String)> {
-    let models = openai::list_models().await.map_err(internal)?;
-    Ok(Json(OpenAiModelsResponse {
-        ok: true,
-        models,
-    }))
+#[derive(Debug, Deserialize)]
+struct ProviderModelsQuery {
+    #[serde(default)]
+    endpoint: String,
+}
+
+async fn list_provider_models(
+    Path(provider): Path<String>,
+    Query(query): Query<ProviderModelsQuery>,
+) -> Result<Json<ProviderModelsResponse>, (axum::http::StatusCode, String)> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let adapter = api::provider_adapter(&provider).map_err(bad_request)?;
+    let config = ApiConfig {
+        provider,
+        endpoint: query.endpoint,
+        ..ApiConfig::default()
+    };
+    let models = adapter.list_models(&config).await.map_err(internal)?;
+    Ok(Json(ProviderModelsResponse { ok: true, models }))
 }
 
 async fn list_inference_sessions(

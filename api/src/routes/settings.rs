@@ -174,8 +174,23 @@ async fn get_app_settings(
 
 async fn patch_app_settings(
     State(state): State<AppState>,
-    Json(req): Json<PatchAppSettingsRequest>,
+    axum::Extension(auth): axum::Extension<crate::auth::RequestAuth>,
+    Json(mut req): Json<PatchAppSettingsRequest>,
 ) -> Result<Json<AppSettings>, (axum::http::StatusCode, String)> {
+    if let Some(value) = req.patch.get("sap_systems") {
+        if !auth.principal().is_some_and(|principal| state.local_execution_principal.as_deref() == Some(principal.as_str())) {
+            return Err((StatusCode::FORBIDDEN, "SAP system administration requires an authorized configuration administrator".into()));
+        }
+        let systems = serde_json::from_value::<Vec<crate::development::sap::connections::SapSystem>>(value.clone()).map_err(|_| (StatusCode::BAD_REQUEST, "Invalid SAP system configuration".into()))?;
+        let systems = crate::development::sap::connections::normalize_systems(systems).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        let existing = load_app_settings(&state).await?.sap_systems;
+        for system in &systems {
+            if existing.iter().any(|previous| previous.id == system.id && previous.environment() != system.environment()) {
+                return Err((StatusCode::BAD_REQUEST, "Create a new SAP system when changing the endpoint or client; existing system identifiers are bound to their development environment".into()));
+            }
+        }
+        req.patch["sap_systems"] = json!(systems);
+    }
     if let Some(browser) = req.patch.get("browser").and_then(Value::as_object) {
         if let Some(path) = browser.get("edge_executable_path") {
             let path = path.as_str().ok_or_else(|| (StatusCode::BAD_REQUEST, "browser executable path must be a string".to_string()))?;
@@ -221,10 +236,11 @@ async fn patch_app_settings(
     .map_err(internal)?;
 
     let settings: AppSettings = serde_json::from_value(normalized).map_err(internal)?;
+    state.sap_connections.retain_systems(&settings.sap_systems);
     Ok(Json(settings))
 }
 
-async fn load_app_settings(
+pub(crate) async fn load_app_settings(
     state: &AppState,
 ) -> Result<AppSettings, (axum::http::StatusCode, String)> {
     let value = load_app_settings_value(state).await?;
@@ -285,6 +301,7 @@ fn default_app_settings_value() -> Value {
             "poll_enabled": true,
             "poll_interval_ms": 2000
         },
+        "sap_systems": [],
         "repo_sync": {
             "enabled": false,
             "listen_host": "0.0.0.0",

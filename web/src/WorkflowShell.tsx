@@ -26,14 +26,20 @@ import {
   Text,
   TextInput,
   Textarea,
-  Title
+  Title,
+  Tooltip
 } from '@mantine/core';
-import { IconPlayerPause, IconPlayerPlay, IconRefresh, IconTrash } from '@tabler/icons-react';
+import { IconChevronDown, IconChevronRight, IconPlayerPause, IconPlayerPlay, IconRefresh, IconTrash } from '@tabler/icons-react';
+import { WorkflowTopology, normalizeWorkflowTopologyState, type WorkflowTopologyStage } from './WorkflowTopology';
+
 import {
   createRun,
   applyWorkflowChangeset,
   executeWorkflowCapability,
   createTemplate,
+  buildTemplateExport,
+  importTemplates,
+  parseTemplateBundle,
   deleteRun,
   deleteTemplate,
   getWorkflowChangeset,
@@ -42,7 +48,6 @@ import {
   getRun,
   getRuntimeProjection,
   getRuntimeSnapshot,
-  openRuntimeEventStream,
   openWorkflowRun,
   getStageExecutionChain,
   getWorkflowBuilderCatalog,
@@ -90,14 +95,19 @@ import {
   type WorkflowStageField,
   type WorkflowStepDefinition,
   type WorkflowTemplate,
+  type WorkflowTemplateBundle,
+  type TemplateConflictStrategy,
   type WorkflowTemplateDefinition,
   type WorkflowTransition
 } from './api';
 import { StageInputAttachments, getStageInputAttachments, clearStageInputAttachments, serializeStageInputAttachments } from './StageInputAttachments';
 import { GlobalCapabilitiesPanel } from './GlobalCapabilitiesPanel';
 import { InferenceSessionsPanel } from './InferenceSessionsPanel';
+import { ModelHistoryTranscript } from './ModelHistoryTranscript';
 import { RepoTree, type RepoTreeEntry } from './RepoTree';
 import { ContextExportTree, resolveContextExport } from './Capabilities/ContextExport';
+import { ContextExporter } from './Capabilities/ContextExport/ContextExporter';
+import type { SapContextSelection } from './Capabilities/ContextExport/SapContext';
 import type { DiffPanelState } from './DiffPanel';
 import { PlannerModal } from './PlannerModal';
 import { getPlanner, getPlannerFeature } from './planner_api';
@@ -183,6 +193,12 @@ type ShellView = 'builder' | 'monitor';
 type MonitorView = 'workflow_list' | 'workflow_detail';
 type MonitorHomeView = 'workflows' | 'supervisor' | 'templates' | 'runtime' | 'settings';
 type WorkspaceTabKey = 'workflows' | 'diff' | 'commits' | 'files' | 'capabilities' | 'impact';
+
+const workflowShortcutModifier = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent) ? '⌥' : 'Alt+';
+
+function workflowShortcutLabel(number: number): string {
+  return `${workflowShortcutModifier}${number}`;
+}
 type EventTone = { color: string; label: string };
 
 type InferenceConnectionStatus = { color: string; label: string };
@@ -1337,7 +1353,8 @@ function statusColor(status: WorkflowRunStatus) {
     case 'queued': return 'yellow';
     case 'waiting': return 'grape';
     case 'paused': return 'orange';
-    case 'cancelled': return 'gray';
+    case 'cancelled':
+    case 'archived': return 'gray';
     default: return 'dark';
   }
 }
@@ -1408,10 +1425,140 @@ const StageModifierActions = memo(function StageModifierActions(props: {
   );
 });
 
+const StageInferenceSettingsPanel = memo(function StageInferenceSettingsPanel(props: {
+  fields: WorkflowStageField[];
+  step: WorkflowStepDefinition;
+  runtimeSettings: Record<string, unknown> | undefined;
+  disabled: boolean;
+  onSave: (settings: Record<string, unknown>) => Promise<void>;
+}) {
+  const { fields, step, runtimeSettings, disabled, onSave } = props;
+  const fieldKey = (field: WorkflowStageField) => field.bind_to.split('.').slice(-1)[0]!;
+  const templateValue = (field: WorkflowStageField) => readNestedValue(step, field.bind_to, field.default);
+  const persisted = Object.fromEntries(fields.map((field) => [
+    fieldKey(field),
+    runtimeSettings?.[fieldKey(field)] ?? templateValue(field),
+  ]));
+  const persistedKey = JSON.stringify(persisted);
+  const [draft, setDraft] = useState<Record<string, unknown>>(persisted);
+  const [defaultPromptExpanded, setDefaultPromptExpanded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(JSON.parse(persistedKey) as Record<string, unknown>);
+    setError(null);
+  }, [persistedKey]);
+
+  const valid = fields.every((field) => {
+    const value = draft[fieldKey(field)];
+    if (field.type === 'integer') {
+      const number = Number(value);
+      return String(value ?? '').trim().length > 0 && Number.isInteger(number) && number >= 1 && number <= 86400;
+    }
+    return typeof value === 'string';
+  });
+
+  const settings = Object.fromEntries(fields.map((field) => [
+    fieldKey(field),
+    field.type === 'integer' ? Number(draft[fieldKey(field)]) : draft[fieldKey(field)],
+  ]));
+  const dirty = JSON.stringify(settings) !== persistedKey;
+
+  function update(field: WorkflowStageField, value: unknown) {
+    setDraft((current) => ({ ...current, [fieldKey(field)]: value }));
+    setError(null);
+  }
+
+  async function save() {
+    if (!valid || !dirty || saving || disabled) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave(settings);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Stack gap="xs">
+      {fields.map((field) => field.type === 'integer' ? (
+        <TextInput
+          key={field.key}
+          type="number"
+          label={field.label}
+          size="sm"
+          min={1}
+          max={86400}
+          step={1}
+          value={String(draft[fieldKey(field)] ?? '')}
+          onChange={(event) => update(field, event.currentTarget.value)}
+          disabled={disabled || saving}
+        />
+      ) : (
+        <Stack key={field.key} gap={4}>
+          <Group justify="space-between" wrap="nowrap">
+            <Button
+              size="compact-sm"
+              variant="subtle"
+              color="gray"
+              leftSection={defaultPromptExpanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+              aria-expanded={defaultPromptExpanded}
+              onClick={() => setDefaultPromptExpanded((current) => !current)}
+              styles={{ root: { paddingLeft: 0 } }}
+            >
+              {field.label}
+            </Button>
+            <Text size="xs" c="dimmed">
+              {String(draft[fieldKey(field)] ?? '').trim() ? 'Custom' : 'Inherited'}
+            </Text>
+          </Group>
+          {defaultPromptExpanded ? (
+            <Textarea
+              aria-label={field.label}
+              placeholder={field.ui?.placeholder || 'Leave blank to inherit the stage default'}
+              value={String(draft[fieldKey(field)] ?? '')}
+              onChange={(event) => update(field, event.currentTarget.value)}
+              minRows={field.ui?.min_rows || 3}
+              maxRows={10}
+              autosize
+              disabled={disabled || saving}
+            />
+          ) : null}
+        </Stack>
+      ))}
+      {error ? <Alert color="red">{error}</Alert> : null}
+      <Group justify="flex-end">
+        <Button
+          size="xs"
+          variant="subtle"
+          disabled={disabled || saving}
+          onClick={() => setDraft(Object.fromEntries(fields.map((field) => [fieldKey(field), templateValue(field)])))}
+        >
+          Restore template
+        </Button>
+        <Button
+          size="xs"
+          loading={saving}
+          disabled={disabled || !valid || !dirty}
+          onClick={() => void save()}
+        >
+          Save
+        </Button>
+      </Group>
+    </Stack>
+  );
+});
+
 const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPanel(props: {
   descriptor: WorkflowStageDescriptor | null;
   selectedWorkflowStep: WorkflowStepDefinition | null;
   selectedRunId: string | null;
+  runtimeInferenceSettings: Record<string, unknown> | undefined;
+  onSaveInferenceSettings: (settings: Record<string, unknown>) => Promise<void>;
   repoFragmentSummary: string | null;
   stageApplyError: string;
   stageCompileError: string;
@@ -1443,6 +1590,8 @@ const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPane
     descriptor,
     selectedWorkflowStep,
     selectedRunId,
+    runtimeInferenceSettings,
+    onSaveInferenceSettings,
     repoFragmentSummary,
     stageApplyError,
     stageCompileError,
@@ -1475,8 +1624,10 @@ const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPane
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, unknown>>({});
   const userInputIdentity = `${selectedRunId ?? ''}:${selectedWorkflowStep?.id ?? ''}`;
   const [userInputDraft, setUserInputDraftState] = useState(stageUserInput);
-  const [defaultInputExpanded, setDefaultInputExpanded] = useState(false);
-  const [defaultInputDraft, setDefaultInputDraft] = useState('');
+  const inferenceSettingsFields = useMemo(() =>
+    descriptor?.editable_fields.find((group) => group.key === 'inference_settings')?.fields ?? [],
+    [descriptor]
+  );
 
   const setUserInputDraft = useCallback((value: string) => {
     setUserInputDraftState(value);
@@ -1487,75 +1638,15 @@ const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPane
     setUserInputDraftState(stageUserInput);
   }, [userInputIdentity, stageUserInput]);
   const usesInference = stepUsesCapability(selectedWorkflowStep, 'inference');
-  const configuredDefaultInput = (selectedWorkflowStep?.execution_logic?.automation as { empty_user_input_default?: string } | undefined)?.empty_user_input_default;
-  const descriptorInferenceDefault = (descriptor?.definition_template?.config as Record<string, unknown> | undefined)?.inference_default_user_input;
-  const inheritedDefaultInput = typeof descriptorInferenceDefault === 'string'
-    ? descriptorInferenceDefault
-    : selectedWorkflowStep?.step_type === 'code'
-      ? 'please provide changeset in a codeblock with no comments to align coding'
-      : selectedWorkflowStep?.step_type === 'design' && Boolean(sharedPlannerFragmentState?.fragment_armed)
-        ? 'are you aligned with the feature implementation?'
-        : '';
-  const hasDefaultInputOverride = typeof configuredDefaultInput === 'string' && configuredDefaultInput.trim().length > 0;
-  const resolvedDefaultInput = hasDefaultInputOverride ? configuredDefaultInput : inheritedDefaultInput;
-
-  useEffect(() => {
-    setDefaultInputExpanded(false);
-  }, [userInputIdentity]);
-
-  useEffect(() => {
-    setDefaultInputDraft(resolvedDefaultInput);
-  }, [userInputIdentity, resolvedDefaultInput]);
-
-  function persistDefaultInput() {
-    if (!usesInference || defaultInputDraft === resolvedDefaultInput) return;
-    onPatchSelectedStepConfig('execution_logic.automation.empty_user_input_default', defaultInputDraft.trim() === inheritedDefaultInput.trim() ? '' : defaultInputDraft);
-  }
-
-  const defaultInputControl = usesInference ? (
-    <Button
-      size="xs"
-      variant={defaultInputExpanded ? 'light' : 'subtle'}
-      color="gray"
+  const inferenceSettingsEditor = selectedWorkflowStep && inferenceSettingsFields.length > 0 ? (
+    <StageInferenceSettingsPanel
+      key={userInputIdentity}
+      fields={inferenceSettingsFields}
+      step={selectedWorkflowStep}
+      runtimeSettings={runtimeInferenceSettings}
       disabled={disabled}
-      onClick={() => {
-        if (defaultInputExpanded) persistDefaultInput();
-        setDefaultInputExpanded((current) => !current);
-      }}
-    >
-      Default input
-    </Button>
-  ) : null;
-
-  const defaultInputEditor = usesInference && defaultInputExpanded ? (
-    <Stack gap="xs">
-      <Textarea
-        aria-label="Default user input"
-        value={defaultInputDraft}
-        onChange={(event) => setDefaultInputDraft(event.currentTarget.value)}
-        onBlur={persistDefaultInput}
-        disabled={disabled}
-        minRows={2}
-        maxRows={10}
-        autosize
-      />
-      {hasDefaultInputOverride ? (
-        <Group justify="flex-end">
-          <Button
-            size="xs"
-            variant="subtle"
-            color="gray"
-            disabled={disabled}
-            onClick={() => {
-              setDefaultInputDraft(inheritedDefaultInput);
-              onPatchSelectedStepConfig('execution_logic.automation.empty_user_input_default', '');
-            }}
-          >
-            Restore stage default
-          </Button>
-        </Group>
-      ) : null}
-    </Stack>
+      onSave={onSaveInferenceSettings}
+    />
   ) : null;
   const usesRepoContext = !!selectedWorkflowStep && (
     usesInference
@@ -1614,7 +1705,7 @@ const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPane
       const repoContextArmed = !!sharedInferenceState?.repo_context_armed;
       actions.push({
         key: 'repo_fragment',
-        label: 'Repo fragment',
+        label: 'Context exporter',
         buttonLabel: 'Configure',
         onOpen: onOpenRepoConfig,
         toggleLabel: repoContextArmed ? 'Disarm' : 'Arm',
@@ -1887,8 +1978,6 @@ const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPane
           onChange={setUserInputDraft}
           disabled={disabled}
           minRows={4}
-          defaultInputControl={defaultInputControl}
-          defaultInputEditor={defaultInputEditor}
         />
       );
     }
@@ -1936,23 +2025,22 @@ const BackendDrivenStageInputsPanel = memo(function BackendDrivenStageInputsPane
           onChange={setUserInputDraft}
           disabled={disabled}
           minRows={2}
-          defaultInputControl={defaultInputControl}
-          defaultInputEditor={defaultInputEditor}
         />
       ) : null}
       {selectedWorkflowStep?.step_type !== 'qa'
-        ? descriptor?.editable_fields.map((group) => (
+        ? descriptor?.editable_fields.filter((group) => group.key !== 'inference_settings').map((group) => (
             <Stack key={group.key} gap="xs">
-              {descriptor.editable_fields.length > 1 ? (
-                <Text fw={600} size="sm">{group.label}</Text>
+              {descriptor.editable_fields.filter((candidate) => candidate.key !== 'inference_settings' && candidate.fields.some((field) => fieldVisible(field))).length > 1 ? (
+                <Text fw={500} size="xs" c="dimmed">{group.label}</Text>
               ) : null}
               {group.fields
-                .filter((field) => fieldVisible(field) && field.bind_to !== 'execution_logic.automation.empty_user_input_default')
+                .filter((field) => fieldVisible(field))
                 .map((field) => renderField(field))}
             </Stack>
           ))
         : null}
 
+      {inferenceSettingsEditor}
       {selectedWorkflowStep?.step_type === 'review' ? (
         <Group>
           <Button variant="light" onClick={onOpenChanges} disabled={disabled}>
@@ -2089,7 +2177,7 @@ const SapImportObjectBrowserPanel = memo(function SapImportObjectBrowserPanel(pr
         <ScrollArea h="100%" type="auto">
           <Stack gap="xs" style={{ minWidth: 0, width: '100%' }}>
             {groupedObjects.map(({ group, items }) => {
-              const selectedCount = items.filter((item) => checkedUris.has(item.source_uri || item.uri)).length;
+              const selectedCount = items.filter((item) => checkedUris.has(item.uri)).length;
               const allSelected = items.length > 0 && selectedCount === items.length;
               return (
                 <Box key={group} style={{ width: '100%', border: '1px solid var(--mantine-color-dark-4)', borderRadius: 8, padding: 10 }}>
@@ -2112,7 +2200,7 @@ const SapImportObjectBrowserPanel = memo(function SapImportObjectBrowserPanel(pr
 
                     <Stack gap={2}>
                       {items.map((item) => {
-                        const effectiveUri = item.source_uri || item.uri;
+                        const effectiveUri = item.uri;
                         const displayName = sapObjectDisplayName(item);
                         return (
                           <Group key={effectiveUri} align="flex-start" wrap="nowrap" style={{ borderTop: '1px solid var(--mantine-color-dark-4)', paddingTop: 6, minWidth: 0 }}>
@@ -2176,10 +2264,10 @@ function isStructuralSapObject(item: SapSearchObject): boolean {
 
 const SapExportStageInputsPanel = memo(function SapExportStageInputsPanel(props: {
   selectedWorkflowStep: WorkflowStepDefinition | null;
-  repoRef: string;
+  runId: string | null;
   onPatchSelectedStepConfig: (key: string, value: unknown) => void;
 }) {
-  const { selectedWorkflowStep, repoRef, onPatchSelectedStepConfig } = props;
+  const { selectedWorkflowStep, runId, onPatchSelectedStepConfig } = props;
   const [manifestPathsText, setManifestPathsText] = useState('');
   const [autoActivate, setAutoActivate] = useState(true);
 
@@ -2204,7 +2292,8 @@ const SapExportStageInputsPanel = memo(function SapExportStageInputsPanel(props:
     try {
       setScanBusy(true);
       setStatus(null);
-      const result = await sapScanExportCandidates(repoRef);
+      if (!runId) throw new Error('Select a workflow before scanning development changes');
+      const result = await sapScanExportCandidates(runId);
       setManifests(result.manifests);
       const nextChecked = new Set<string>(selectedManifestPaths);
       for (const item of result.manifests) {
@@ -2245,7 +2334,7 @@ const SapExportStageInputsPanel = memo(function SapExportStageInputsPanel(props:
           variant="default"
           onClick={() => void handleScan()}
           loading={scanBusy}
-          disabled={!repoRef.trim()}
+          disabled={!runId}
         >
           Scan local SAP manifests
         </Button>
@@ -2367,11 +2456,25 @@ export function WorkflowShell(props: {
   const [monitorView, setMonitorView] = useState<MonitorView>('workflow_list');
   const [monitorHomeView, setMonitorHomeView] = useState<MonitorHomeView>('workflows');
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<WorkspaceTabKey>('workflows');
+  const [workspaceTabMounts, setWorkspaceTabMounts] = useState<{
+    runId: string | null;
+    tabs: WorkspaceTabKey[];
+  }>({ runId: null, tabs: ['workflows'] });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [overlayPlanner, setOverlayPlanner] = useState<{ supervisorId: string; title: string; rootRepoPath: string } | null>(null);
 
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
+  const [templateExportOpen, setTemplateExportOpen] = useState(false);
+  const [templateImportOpen, setTemplateImportOpen] = useState(false);
+  const [templateExportSelection, setTemplateExportSelection] = useState<string[]>([]);
+  const [templateImportBundle, setTemplateImportBundle] = useState<WorkflowTemplateBundle | null>(null);
+  const [templateImportSelection, setTemplateImportSelection] = useState<number[]>([]);
+  const [templateImportStrategy, setTemplateImportStrategy] = useState<TemplateConflictStrategy>('skip');
+  const [templateTransferBusy, setTemplateTransferBusy] = useState(false);
+  const [templateTransferMessage, setTemplateTransferMessage] = useState<string | null>(null);
+  const templateImportFileRef = useRef<HTMLInputElement | null>(null);
+
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [events, setEvents] = useState<WorkflowEvent[]>([]);
   const [allWorkflowEvents, setAllWorkflowEvents] = useState<Record<string, WorkflowEvent[]>>({});
@@ -2395,6 +2498,7 @@ export function WorkflowShell(props: {
   const runtimeProjectionLastRequestedAtRef = useRef<Record<string, number>>({});
   const workflowDetailContentRef = useRef<HTMLDivElement | null>(null);
   const [workflowDetailPanelHeight, setWorkflowDetailPanelHeight] = useState<number | null>(null);
+  const [workflowMobileView, setWorkflowMobileView] = useState<'controls' | 'sessions' | 'events'>('sessions');
 
 
   function patchRuntimeDeployQAField<K extends keyof DeployQAValues>(
@@ -2425,6 +2529,20 @@ export function WorkflowShell(props: {
       .catch((err) => {
         setError(err instanceof Error ? err.message : String(err));
       });
+  }
+
+  async function saveSelectedStageInferenceSettings(settings: Record<string, unknown>) {
+    if (!selectedRunId || !selectedWorkflowStep || isBackendRunLocked) {
+      throw new Error('Workflow stage is unavailable or locked');
+    }
+    const runId = selectedRunId;
+    const stepId = selectedWorkflowStep.id;
+    await patchWorkflowStageState(runId, stepId, {
+      execution_logic: {
+        automation: settings,
+      },
+    });
+    await refreshRunDetails(runId);
   }
 
   function patchSelectedStepDescriptorField(bindTo: string, value: unknown) {
@@ -2665,6 +2783,7 @@ export function WorkflowShell(props: {
       ? `Workflow · ${runTitle}`
       : `Workflow · ${tabTitle} · ${runTitle}`;
   }, [monitorView, selectedRun, activeWorkspaceTab]);
+  const isArchivedRun = selectedRun?.status === 'archived';
   const isInteractiveMode = selectedRun?.status === 'paused'
     || selectedRun?.status === 'waiting'
     || selectedRun?.status === 'draft'
@@ -3059,11 +3178,12 @@ export function WorkflowShell(props: {
     try {
       setSapImportSearchBusy(true);
       setSapImportStatus(null);
-      const result = await sapSearchObjects(packageName, sapImportIncludeSubpackages);
+      if (!selectedRunId) throw new Error('Select a workflow before searching the development repository');
+      const result = await sapSearchObjects(selectedRunId, packageName, sapImportIncludeSubpackages);
       setSapImportObjects(result.objects);
       const nextChecked = new Set<string>(sapImportSelectedObjectUris);
       for (const item of result.objects) {
-        const effectiveUri = item.source_uri || item.uri;
+        const effectiveUri = item.uri;
         if (sapImportSelectedObjectUris.has(effectiveUri)) {
           nextChecked.add(effectiveUri);
         }
@@ -3095,7 +3215,7 @@ export function WorkflowShell(props: {
     setSapImportCheckedUris((prev) => {
       const next = new Set(prev);
       for (const item of items) {
-        const effectiveUri = item.source_uri || item.uri;
+        const effectiveUri = item.uri;
         if (checked) next.add(effectiveUri); else next.delete(effectiveUri);
       }
       return next;
@@ -3105,7 +3225,7 @@ export function WorkflowShell(props: {
   async function applySapImportSelection() {
     const nextChecked = Array.from(sapImportCheckedUris);
     const selectedObjects = sapImportObjects
-      .filter((item) => nextChecked.includes(item.uri) || nextChecked.includes(item.source_uri || ''))
+      .filter((item) => nextChecked.includes(item.uri))
       .map((item) => ({
         object_uri: item.uri,
         object_name: item.name,
@@ -3439,14 +3559,38 @@ export function WorkflowShell(props: {
   }, [selectedRunId]);
 
   useEffect(() => {
+    setWorkspaceTabMounts((current) => {
+      if (current.runId !== selectedRunId) {
+        return { runId: selectedRunId, tabs: [activeWorkspaceTab] };
+      }
+      if (current.tabs.includes(activeWorkspaceTab)) return current;
+      return {
+        runId: selectedRunId,
+        tabs: [...current.tabs, activeWorkspaceTab]
+      };
+    });
+  }, [selectedRunId, activeWorkspaceTab]);
+
+  const mountedWorkspaceTabs = workspaceTabMounts.runId === selectedRunId
+    ? workspaceTabMounts.tabs.includes(activeWorkspaceTab)
+      ? workspaceTabMounts.tabs
+      : [...workspaceTabMounts.tabs, activeWorkspaceTab]
+    : [activeWorkspaceTab];
+
+  useEffect(() => {
     const contentElement = workflowDetailContentRef.current;
     if (!contentElement) return;
 
     function updatePanelHeight(element: HTMLDivElement) {
-      const rect = element.getBoundingClientRect();
+      if (window.matchMedia('(max-width: 1199px)').matches) {
+        setWorkflowDetailPanelHeight(null);
+        return;
+      }
+
+      const top = element.closest('.mdev-workflow-detail-grid')?.getBoundingClientRect().top ?? element.getBoundingClientRect().top;
       const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
-      const availableHeight = Math.max(0, viewportHeight - rect.top - 16);
-      setWorkflowDetailPanelHeight(Math.ceil(Math.max(rect.height, availableHeight)));
+      const height = Math.max(320, Math.floor(viewportHeight - top - 16));
+      setWorkflowDetailPanelHeight((previous) => previous === height ? previous : height);
     }
 
     const updateCurrentPanelHeight = () => updatePanelHeight(contentElement);
@@ -3548,48 +3692,6 @@ export function WorkflowShell(props: {
 
   useEffect(() => {
     let cancelled = false;
-    const routedRunId = props.route?.workflowRunId?.trim() ?? '';
-
-    if (routedRunId) {
-      const source = openRuntimeEventStream({
-        scope: 'workflow',
-        run_id: routedRunId
-      });
-
-      source.onopen = () => {
-        if (cancelled) return;
-        setRuntimeEvents((prev) => ({ ...prev, connected: true }));
-      };
-
-      source.addEventListener('runtime_snapshot', (raw) => {
-        if (cancelled) return;
-        try {
-          const snapshot = JSON.parse((raw as MessageEvent<string>).data) as RuntimeSnapshotResponse;
-          setRuntimeEvents((prev) => reduceRuntimeSnapshot(prev, snapshot));
-          hydrateRunsFromRuntimeSnapshot(snapshot.nodes ?? []);
-        } catch {
-        }
-      });
-
-      source.addEventListener('runtime_event', (raw) => {
-        if (cancelled) return;
-        try {
-          const incoming = JSON.parse((raw as MessageEvent<string>).data) as RuntimeEventEnvelope;
-          applyLiveWorkflowEvent(incoming.event);
-        } catch {
-        }
-      });
-
-      source.onerror = () => {
-        if (cancelled) return;
-        setRuntimeEvents((prev) => ({ ...prev, connected: false }));
-      };
-
-      return () => {
-        cancelled = true;
-        source.close();
-      };
-    }
 
     async function loadInitialGraph() {
       try {
@@ -3652,13 +3754,15 @@ export function WorkflowShell(props: {
       return;
     }
 
+    let cancelled = false;
     void Promise.all([
       getRun(routedRunId),
       listTemplates()
     ]).then(([run, templatesRes]) => {
+      if (cancelled) return;
       setRuns((prev) => {
         const existing = prev.find((item) => item.id === run.id);
-        if (!existing) return [run];
+        if (!existing) return [run, ...prev];
 
         const existingUpdatedAt = Date.parse(existing.updated_at);
         const fetchedUpdatedAt = Date.parse(run.updated_at);
@@ -3666,7 +3770,7 @@ export function WorkflowShell(props: {
           && Number.isFinite(fetchedUpdatedAt)
           && existingUpdatedAt > fetchedUpdatedAt;
 
-        return [existingIsNewer ? existing : run];
+        return [existingIsNewer ? existing : run, ...prev.filter(item => item.id !== run.id)];
       });
       setTemplates(templatesRes);
       setSelectedRunId(run.id);
@@ -3674,7 +3778,8 @@ export function WorkflowShell(props: {
         setSelectedTemplateId(templatesRes[0].id);
       }
     }).catch(() => undefined);
-  }, []);
+    return () => { cancelled = true; };
+  }, [props.route?.workflowRunId]);
 
   useEffect(() => {
     if (!selectedRunId) return;
@@ -4172,11 +4277,11 @@ export function WorkflowShell(props: {
     if (manuallyExpandedLiveExecutionIds.has(trail.key)) return true;
     if (manuallyCollapsedLiveExecutionIds.has(trail.key)) return false;
     if (stickyCompletedLiveExecutionId === trail.key) return true;
-    return getLiveExecutionDefaultExpanded(trail);
+    return liveExecutionTrails.findIndex((item) => item.key === trail.key) < 8;
   }
 
   function toggleLiveExecutionExpanded(trail: LiveStageTrail) {
-    const defaultExpanded = getLiveExecutionDefaultExpanded(trail);
+    const defaultExpanded = liveExecutionTrails.findIndex((item) => item.key === trail.key) < 8;
     const currentlyExpanded = isLiveExecutionExpanded(trail);
 
     if (currentlyExpanded) {
@@ -4867,6 +4972,25 @@ export function WorkflowShell(props: {
     return projection;
   }
 
+  function replayStageStatus(stage: EventChainSummaryResponse['stages'][number]): string {
+    if (stage.capabilities.length === 0) return stage.status;
+    const sortedCapabilities = [...stage.capabilities].sort((a, b) => {
+      const aTime = a.started_at || a.latest_created_at;
+      const bTime = b.started_at || b.latest_created_at;
+      return aTime.localeCompare(bTime) || a.latest_created_at.localeCompare(b.latest_created_at);
+    });
+    const terminalCapability = sortedCapabilities[sortedCapabilities.length - 1];
+    if (!terminalCapability) return stage.status;
+    const status = executionPresentation(terminalCapability.status).status;
+    if (status === 'completed' || status === 'failed' || status === 'paused') return status;
+    if (status === 'user_input') return 'waiting';
+    if (!stage.is_active) {
+      const stageStatus = executionPresentation(stage.status).status;
+      if (stageStatus === 'completed' || stageStatus === 'failed' || stageStatus === 'paused') return stageStatus;
+    }
+    return 'running';
+  }
+
   function mapLiveExecutionTrailsFromProjection(projection: EventChainSummaryResponse): LiveStageTrail[] {
     const stagesByExecutionId = new Map<string, EventChainSummaryResponse['stages'][number]>();
     for (const stage of projection.stages) {
@@ -4882,7 +5006,7 @@ export function WorkflowShell(props: {
       stepId: stage.step_id,
       label: stage.label,
       stageExecutionId: stage.stage_execution_id,
-      status: stage.status,
+      status: replayStageStatus(stage),
       latestCreatedAt: stage.latest_created_at,
       durationMs: stage.duration_ms,
       isActive: stage.is_active,
@@ -5395,6 +5519,75 @@ export function WorkflowShell(props: {
     setJsonDraft(JSON.stringify(template.definition, null, 2));
     setBuilderMode('builder');
     setLoadTemplateOpen(false);
+  }
+
+  function openTemplateExport() {
+    setTemplateExportSelection(templates.map((template) => template.id));
+    setTemplateTransferMessage(null);
+    setTemplateExportOpen(true);
+  }
+
+  function openTemplateImport() {
+    setTemplateImportBundle(null);
+    setTemplateImportSelection([]);
+    setTemplateImportStrategy('skip');
+    setTemplateTransferMessage(null);
+    if (templateImportFileRef.current) templateImportFileRef.current.value = '';
+    setTemplateImportOpen(true);
+  }
+
+  async function handleTemplateImportFile(file: File | null) {
+    if (!file) return;
+    try {
+      setTemplateTransferMessage(null);
+      setTemplateImportBundle(null);
+      setTemplateImportSelection([]);
+      if (file.size > 10 * 1024 * 1024) {
+        throw new Error('Template file exceeds the 10 MB limit');
+      }
+      const bundle = parseTemplateBundle(JSON.parse(await file.text()));
+      setTemplateImportBundle(bundle);
+      setTemplateImportSelection(bundle.templates.map((_, index) => index));
+    } catch (err) {
+      setTemplateTransferMessage(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function handleTemplateExport() {
+    try {
+      const selected = templates.filter((template) => templateExportSelection.includes(template.id));
+      if (!selected.length) throw new Error('Select at least one template');
+      const bundle = buildTemplateExport(selected);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `mdev-workflow-templates-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTemplateExportOpen(false);
+    } catch (err) {
+      setTemplateTransferMessage(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleTemplateImport() {
+    if (!templateImportBundle || !templateImportSelection.length) return;
+    try {
+      setTemplateTransferBusy(true);
+      setTemplateTransferMessage(null);
+      const result = await importTemplates(templateImportBundle, templateImportSelection, templateImportStrategy);
+      await refreshRunsAndTemplates();
+      setTemplateImportOpen(false);
+      setTemplateImportBundle(null);
+      setTemplateTransferMessage(`Imported ${result.imported}, updated ${result.updated}, renamed ${result.renamed}, skipped ${result.skipped} templates.`);
+    } catch (err) {
+      setTemplateTransferMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTemplateTransferBusy(false);
+    }
   }
 
   async function handleDeleteTemplate(templateId: string) {
@@ -6145,25 +6338,11 @@ export function WorkflowShell(props: {
       return parts.join('\n\n');
     }
 
-    const sourceEvents = events.length > 0 ? events : executionItems;
-    const turns = collectModelIoTurns(sourceEvents);
-
-    if (turns.length > 0) return `${turns.length.toLocaleString()} model history turns`;
-    if (selectedLiveExecutionState?.loading) return '### MODEL I/O HISTORY\nLoading workflow model history…';
-    if (selectedLiveExecutionState?.error) return `### MODEL I/O HISTORY\nUnable to load workflow model history: ${selectedLiveExecutionState.error}`;
     return '';
   }, [composedInferencePrompt, events, inferenceResponse, selectedLiveExecutionState, selectedStepId, selectedWorkflowStep?.step_type]);
 
-  const modelHistoryTurns = useMemo(() => {
-    const executionItems = selectedLiveExecutionState?.chain?.items ?? [];
-    const sourceEvents = events.length > 0 ? events : executionItems;
-    return collectModelIoTurns(sourceEvents);
-  }, [events, selectedLiveExecutionState]);
-
-  const modelHistoryText = useMemo(() => modelHistoryCopyText(modelHistoryTurns), [modelHistoryTurns]);
-
   const previewViewerContent = previewViewerMode === 'stream'
-    ? (modelHistoryText || stageStreamContent)
+    ? stageStreamContent
     : previewViewerMode === 'prompt'
       ? composedInferencePrompt
       : inferenceResponse;
@@ -6559,18 +6738,11 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
             <Tabs.Tab value="diff">Diff</Tabs.Tab>
           </Tabs.List>
           <Tabs.Panel value="model_io" pt="sm" style={{ flex: 1, minHeight: 0 }}>
-            {renderPreviewPanel(
-              'Model history',
-              stageStreamContent,
-              emptyText,
-              'stream',
-              <ModelHistoryContent
-                turns={modelHistoryTurns}
-                fallbackInput={composedInferencePrompt}
-                fallbackOutput={inferenceResponse}
-                emptyText={emptyText}
-              />
-            )}
+            <ModelHistoryTranscript
+              runId={selectedRunId}
+              emptyText={emptyText}
+              onFullScreen={() => { setPreviewViewerMode('stream'); setResponseViewerOpen(true); }}
+            />
           </Tabs.Panel>
           <Tabs.Panel value="diff" pt="sm" style={{ flex: 1, minHeight: 0 }}>
             <Suspense fallback={
@@ -6595,16 +6767,11 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
     if (selectedWorkflowStep?.step_type === 'sap_export') {
       return <></>;
     }
-    return renderPreviewPanel(
-      'Model history',
-      stageStreamContent,
-      emptyText,
-      'stream',
-      <ModelHistoryContent
-        turns={modelHistoryTurns}
-        fallbackInput={composedInferencePrompt}
-        fallbackOutput={inferenceResponse}
+    return (
+      <ModelHistoryTranscript
+        runId={selectedRunId}
         emptyText={emptyText}
+        onFullScreen={() => { setPreviewViewerMode('stream'); setResponseViewerOpen(true); }}
       />
     );
   }
@@ -7020,7 +7187,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
     patchBuilderCapability(capabilityKey, patch);
   }
 
-  async function handleSaveBuilderRepoContext() {
+  async function handleSaveBuilderRepoContext(sapSelection?: SapContextSelection) {
     const includeDirectories = Array.from(selectedRepoDirs).map((item) => item.trim()).filter(Boolean).sort();
     const includeFiles = Array.from(new Set(selectedRepoPaths.map((item) => item.trim()).filter(Boolean))).sort();
     const excludeDirectories = stageRepoContextExcludeDirectoriesText
@@ -7061,7 +7228,18 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
     }
 
     if (!selectedRun) return;
-    await syncInteractiveGlobalState();
+    const payload = buildInteractiveGlobalStatePayload();
+    if (sapSelection) {
+      if (!selectedRunStepId) throw new Error('Select a workflow stage before saving SAP context');
+      const capabilities = (payload.capabilities ?? {}) as Record<string, unknown>;
+      const exporter = (capabilities.context_export ?? {}) as Record<string, unknown>;
+      const selections = (exporter.provider_selections ?? {}) as Record<string, unknown>;
+      const stageSelection = (selections[selectedRunStepId] ?? {}) as Record<string, unknown>;
+      capabilities.context_export = { ...exporter, provider_selections: { ...selections, [selectedRunStepId]: { ...stageSelection, sap: sapSelection } } };
+      payload.capabilities = capabilities;
+    }
+    await patchWorkflowGlobalState(selectedRun.id, payload);
+    await refreshRunDetails(selectedRun.id);
     syncRepoSelectionState(includeFiles);
     setRepoContextConfigOpen(false);
   }
@@ -7175,8 +7353,8 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
         return;
       }
 
-      const key = event.key;
-      if (!/^[1-9]$/.test(key)) {
+      const key = /^Digit[1-6]$/.test(event.code) ? event.code.slice(-1) : event.key;
+      if (!/^[1-6]$/.test(key)) {
         return;
       }
 
@@ -7223,7 +7401,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
 
 
   return (
-    <AppShell padding="md">
+    <AppShell padding="md" className="mdev-responsive-shell">
       <AppShell.Main>
         <Stack>
           {error ? <Alert color="red">{error}</Alert> : null}
@@ -7232,6 +7410,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
             <>
               <AppHeader
                 active="workflows"
+                contextLabel={selectedRun?.status ?? 'Workflow'}
                 onChange={(next) => {
                   setView('monitor');
                   setMonitorView('workflow_list');
@@ -7252,18 +7431,32 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                 }}
               >
                 <Tabs
-                    value={activeWorkspaceTab}
-                    onChange={(value) => setActiveWorkspaceTab((value as WorkspaceTabKey) ?? 'workflows')}
-                  >
-                    <Tabs.List style={{ borderBottom: 0 }}>
-                  <Tabs.Tab value="workflows">Home (Alt+1)</Tabs.Tab>
-                  <Tabs.Tab value="diff" disabled={!((selectedRun?.repo_ref ?? repoRef ?? '').trim())}>Changes (Alt+2)</Tabs.Tab>
-                  <Tabs.Tab value="commits" disabled={!((selectedRun?.repo_ref ?? repoRef ?? '').trim())}>Commits (Alt+3)</Tabs.Tab>
-                  <Tabs.Tab value="files" disabled={!((selectedRun?.repo_ref ?? repoRef ?? '').trim())}>Repository (Alt+4)</Tabs.Tab>
-                  <Tabs.Tab value="capabilities">Capabilities (Alt+5)</Tabs.Tab>
-                  <Tabs.Tab value="impact">Impact (Alt+6)</Tabs.Tab>
-                    </Tabs.List>
-                  </Tabs>
+                  value={isArchivedRun ? 'impact' : activeWorkspaceTab}
+                  onChange={(value) => { if (!isArchivedRun) setActiveWorkspaceTab((value as WorkspaceTabKey) ?? 'workflows'); }}
+                  className="workspace-nav"
+                >
+                  <Tabs.List className="workspace-nav__list" aria-label="Workflow navigation">
+                    {([
+                      { value: 'workflows', label: 'Home', shortcut: 1, requiresRepo: false },
+                      { value: 'diff', label: 'Changes', shortcut: 2, requiresRepo: true },
+                      { value: 'commits', label: 'Commits', shortcut: 3, requiresRepo: true },
+                      { value: 'files', label: 'Repository', shortcut: 4, requiresRepo: true },
+                      { value: 'capabilities', label: 'Capabilities', shortcut: 5, requiresRepo: false },
+                      { value: 'impact', label: 'Impact', shortcut: 6, requiresRepo: false },
+                    ] as const).map((item) => (
+                      <Tabs.Tab
+                        key={item.value}
+                        value={item.value}
+                        className="workspace-nav__tab"
+                        disabled={isArchivedRun ? item.value !== 'impact' : item.requiresRepo && !((selectedRun?.repo_ref ?? repoRef ?? '').trim())}
+                        title={`${item.label} (${workflowShortcutLabel(item.shortcut)})`}
+                      >
+                        <span>{item.label}</span>
+                        <span className="workspace-nav__shortcut" aria-hidden="true">{workflowShortcutLabel(item.shortcut)}</span>
+                      </Tabs.Tab>
+                    ))}
+                  </Tabs.List>
+                </Tabs>
               </AppHeader>
             </>
           ) : null}
@@ -7278,12 +7471,13 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
               fullScreen
               padding="md"
               zIndex={200}
+              classNames={{ body: 'mdev-builder-modal-body' }}
               styles={{
-                body: { paddingTop: 0, height: 'calc(100vh - 72px)' },
+                body: { paddingTop: 0, height: 'calc(100dvh - 72px)' },
                 content: { background: 'var(--mantine-color-body)' }
               }}
             >
-              <Stack h="100%" gap="sm">
+              <Stack className="mdev-builder-modal-content" h="100%" gap="sm">
                 <AppSurface p="sm">
                   <Stack gap="sm">
                     <Group justify="space-between" align="flex-start" wrap="wrap">
@@ -7317,7 +7511,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                   </Stack>
                 </AppSurface>
 
-                <AppSurface p={0} style={{ overflow: 'hidden', flex: 1, minHeight: 0 }}>
+                <AppSurface className="mdev-builder-modal-workspace" p={0} style={{ overflow: 'hidden', flex: 1, minHeight: 0 }}>
                   <WorkflowBuilderEditor
                     key={`builder-load-${builderLoadRevision}`}
                     initialDefinition={loadedTemplateDefinition}
@@ -7367,7 +7561,21 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                 </AppSurface>
               </Stack>
             </Modal>
-          ) : activeWorkspaceTab === 'diff' ? (
+          ) : (
+            <>
+              {(monitorView === 'workflow_detail'
+                ? (isArchivedRun ? ['impact' as WorkspaceTabKey] : mountedWorkspaceTabs)
+                : ['workflows' as WorkspaceTabKey]
+              ).map((renderedTab) => (
+                <div
+                  key={`${selectedRunId ?? 'none'}:${renderedTab}`}
+                  style={{
+                    display: monitorView !== 'workflow_detail' || renderedTab === (isArchivedRun ? 'impact' : activeWorkspaceTab)
+                      ? undefined
+                      : 'none'
+                  }}
+                >
+                  {renderedTab === 'diff' ? (
             <Suspense fallback={<Card withBorder p="lg"><Group gap="xs"><Loader size="sm" /><Text size="sm" c="dimmed">Loading changes view…</Text></Group></Card>}>
               <DiffPanel
                 runId={selectedRunId}
@@ -7377,21 +7585,23 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                 forceViewerOpen
               />
             </Suspense>
-          ) : activeWorkspaceTab === 'commits' ? (
+          ) : renderedTab === 'commits' ? (
             <Suspense fallback={<Card withBorder p="lg"><Group gap="xs"><Loader size="sm" /><Text size="sm" c="dimmed">Loading commit summary…</Text></Group></Card>}>
               <CommitSummaryPanel repoRef={(selectedRun?.repo_ref ?? repoRef ?? '').trim()} />
             </Suspense>
-          ) : activeWorkspaceTab === 'files' ? (
+          ) : renderedTab === 'files' ? (
             <Suspense fallback={<Card withBorder p="lg"><Group gap="xs"><Loader size="sm" /><Text size="sm" c="dimmed">Loading repository view…</Text></Group></Card>}>
               <RepoMonacoFileEditorPanel runId={selectedRun?.id ?? ''} />
             </Suspense>
-          ) : activeWorkspaceTab === 'impact' ? (
+          ) : renderedTab === 'impact' ? (
             <Suspense fallback={<Card withBorder p="lg"><Loader size="sm" /></Card>}>
               <ImpactPanel runId={selectedRunId} />
             </Suspense>
-          ) : activeWorkspaceTab === 'capabilities' ? (
+          ) : renderedTab === 'capabilities' ? (
             <Card withBorder>
               <GlobalCapabilitiesPanel
+                workflowRunId={selectedRun?.id ?? null}
+                onSapSaved={refreshRunDetails}
                 repoContextArmed={!!sharedInferenceState?.repo_context_armed}
                 changesetSchemaArmed={!!sharedInferenceState?.changeset_schema_armed}
                 plannerArmed={Boolean(sharedPlannerFragmentState?.fragment_armed || sharedPlannerFragmentState?.planner_id)}
@@ -7459,6 +7669,95 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                   navigate={props.navigate}
                 />
               ) : monitorHomeView === 'templates' ? (
+                <>
+                <Modal opened={templateExportOpen} onClose={() => setTemplateExportOpen(false)} title="Export templates" size="lg" centered>
+                  <Stack gap="md">
+                    <Group justify="space-between">
+                      <Text size="sm">{templateExportSelection.length} of {templates.length} selected</Text>
+                      <Group gap="xs">
+                        <Button size="xs" variant="subtle" onClick={() => setTemplateExportSelection(templates.map((template) => template.id))}>Select all</Button>
+                        <Button size="xs" variant="subtle" onClick={() => setTemplateExportSelection([])}>Deselect all</Button>
+                      </Group>
+                    </Group>
+                    <ScrollArea.Autosize mah={400}>
+                      <Stack gap="xs">
+                        {templates.map((template) => (
+                          <Checkbox
+                            key={template.id}
+                            label={template.name}
+                            description={template.description || undefined}
+                            checked={templateExportSelection.includes(template.id)}
+                            onChange={(event) => setTemplateExportSelection((current) => event.currentTarget.checked ? [...current, template.id] : current.filter((id) => id !== template.id))}
+                          />
+                        ))}
+                      </Stack>
+                    </ScrollArea.Autosize>
+                    {templateTransferMessage && <Alert color="red">{templateTransferMessage}</Alert>}
+                    <Group justify="flex-end">
+                      <Button variant="default" onClick={() => setTemplateExportOpen(false)}>Cancel</Button>
+                      <Button disabled={!templateExportSelection.length} onClick={handleTemplateExport}>Download JSON</Button>
+                    </Group>
+                  </Stack>
+                </Modal>
+                <Modal opened={templateImportOpen} onClose={() => !templateTransferBusy && setTemplateImportOpen(false)} title="Import templates" size="lg" centered closeOnClickOutside={!templateTransferBusy} closeOnEscape={!templateTransferBusy}>
+                  <Stack gap="md">
+                    <input
+                      ref={templateImportFileRef}
+                      type="file"
+                      accept=".json,application/json"
+                      aria-label="Choose template JSON file"
+                      onChange={(event) => void handleTemplateImportFile(event.currentTarget.files?.[0] ?? null)}
+                    />
+                    {templateImportBundle && (
+                      <>
+                        <Group justify="space-between">
+                          <Text size="sm">{templateImportSelection.length} of {templateImportBundle.templates.length} selected</Text>
+                          <Group gap="xs">
+                            <Button size="xs" variant="subtle" onClick={() => setTemplateImportSelection(templateImportBundle.templates.map((_, index) => index))}>Select all</Button>
+                            <Button size="xs" variant="subtle" onClick={() => setTemplateImportSelection([])}>Deselect all</Button>
+                          </Group>
+                        </Group>
+                        <ScrollArea.Autosize mah={350}>
+                          <Stack gap="xs">
+                            {templateImportBundle.templates.map((template, index) => {
+                              const existing = templates.some((item) => item.name === template.name);
+                              const protectedTemplate = template.name === 'Default refinement workflow';
+                              return (
+                                <Checkbox
+                                  key={index}
+                                  checked={templateImportSelection.includes(index)}
+                                  disabled={protectedTemplate || templateTransferBusy}
+                                  onChange={(event) => setTemplateImportSelection((current) => event.currentTarget.checked ? [...current, index] : current.filter((value) => value !== index))}
+                                  label={template.name}
+                                  description={`${protectedTemplate ? 'Protected system template' : existing ? 'Name already exists' : 'New template'}${template.repo_ref ? ` · Repo: ${template.repo_ref}` : ''}`}
+                                />
+                              );
+                            })}
+                          </Stack>
+                        </ScrollArea.Autosize>
+                        <Select
+                          label="When a template name already exists"
+                          value={templateImportStrategy}
+                          onChange={(value) => setTemplateImportStrategy((value ?? 'skip') as TemplateConflictStrategy)}
+                          data={[
+                            { value: 'skip', label: 'Skip existing templates' },
+                            { value: 'overwrite', label: 'Overwrite existing templates' },
+                            { value: 'rename', label: 'Import with a new name' }
+                          ]}
+                          disabled={templateTransferBusy}
+                        />
+                        {templateImportBundle.templates.some((template) => template.repo_ref && (/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(template.repo_ref))) && (
+                          <Alert color="yellow">Some templates contain absolute repository paths. Verify these paths after import.</Alert>
+                        )}
+                      </>
+                    )}
+                    {templateTransferMessage && <Alert color="red">{templateTransferMessage}</Alert>}
+                    <Group justify="flex-end">
+                      <Button variant="default" disabled={templateTransferBusy} onClick={() => setTemplateImportOpen(false)}>Cancel</Button>
+                      <Button loading={templateTransferBusy} disabled={!templateImportBundle || !templateImportSelection.some((index) => templateImportBundle.templates[index]?.name !== 'Default refinement workflow')} onClick={() => void handleTemplateImport()}>Import selected</Button>
+                    </Group>
+                  </Stack>
+                </Modal>
                 <AppSurface p="md">
                   <Stack gap="sm">
                     <Group justify="space-between" align="center" wrap="wrap">
@@ -7466,12 +7765,19 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                         <Title order={4}>Templates</Title>
                         <Badge variant="light" color="gray">{templates.length}</Badge>
                       </Group>
+                      <Group gap="xs">
+                        <Button variant="default" size="xs" onClick={openTemplateImport} disabled={templateTransferBusy}>Import</Button>
+                        <Button variant="default" size="xs" onClick={openTemplateExport} disabled={templates.length === 0 || templateTransferBusy}>Export</Button>
+                      </Group>
                     </Group>
+                    {templateTransferMessage && !templateImportOpen && !templateExportOpen ? (
+                      <Alert color="blue" withCloseButton onClose={() => setTemplateTransferMessage(null)}>{templateTransferMessage}</Alert>
+                    ) : null}
 
                     {templates.length === 0 ? (
                       <Text size="sm" c="dimmed">No saved templates yet.</Text>
                     ) : (
-                      <Table striped highlightOnHover>
+                      <Table striped highlightOnHover className="mdev-responsive-table mdev-templates-table">
                         <Table.Thead>
                           <Table.Tr>
                             <Table.Th>Template</Table.Th>
@@ -7483,19 +7789,19 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                         <Table.Tbody>
                           {templates.map((template) => (
                             <Table.Tr key={template.id}>
-                              <Table.Td>
+                              <Table.Td data-label="Template" data-column="primary">
                                 <Text fw={700}>{template.name}</Text>
                               </Table.Td>
-                              <Table.Td>
+                              <Table.Td data-label="Description" data-column="description">
                                 <Text size="sm" c="dimmed" lineClamp={2}>
                                   {template.description || 'No description provided.'}
                                 </Text>
                               </Table.Td>
-                              <Table.Td>
+                              <Table.Td data-label="Repository" data-column="repository">
                                 <Code>{template.repo_ref || '—'}</Code>
                               </Table.Td>
-                              <Table.Td>
-                                <Group gap="xs" wrap="nowrap">
+                              <Table.Td data-label="Actions" data-column="actions">
+                                <Group gap="xs" wrap="wrap">
                                   <Button
                                     size="compact-xs"
                                     variant="light"
@@ -7528,6 +7834,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                     )}
                   </Stack>
                 </AppSurface>
+                </>
               ) : (
                 <>
                   <AppSurface p="md">
@@ -7538,7 +7845,8 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                           <Badge variant="light" color="gray">{runs.length}</Badge>
                         </Group>
                       </Group>
-                      <Table striped highlightOnHover>
+                      <Table.ScrollContainer minWidth={0} className="mdev-workflow-list-region">
+                        <Table striped highlightOnHover className="mdev-workflow-table">
                         <Table.Thead>
                           <Table.Tr>
                             <Table.Th>Workflow</Table.Th>
@@ -7552,17 +7860,17 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                         <Table.Tbody>
                           {runs.map((run) => (
                             <Table.Tr key={run.id}>
-                              <Table.Td>
+                              <Table.Td data-label="Workflow" data-column="workflow">
                                 <Anchor href={workflowRoute(run.id)} onClick={(event) => handleWorkflowLinkClick(event, run.id)}>
                                   {run.title}
                                 </Anchor>
                               </Table.Td>
-                              <Table.Td><Badge color={statusColor(run.status)}>{run.status}</Badge></Table.Td>
-                              <Table.Td><Code>{run.current_step_id ?? '—'}</Code></Table.Td>
-                              <Table.Td><Code>{run.repo_ref}</Code></Table.Td>
-                              <Table.Td>{formatTimestamp(run.updated_at)}</Table.Td>
-                              <Table.Td>
-                                <Group gap="xs">
+                              <Table.Td data-label="Status" data-column="status"><Badge color={statusColor(run.status)}>{run.status}</Badge></Table.Td>
+                              <Table.Td data-label="Current step" data-column="step"><Code>{run.current_step_id ?? '—'}</Code></Table.Td>
+                              <Table.Td data-label="Repository" data-column="repository"><Code>{run.repo_ref}</Code></Table.Td>
+                              <Table.Td data-label="Updated" data-column="updated">{formatTimestamp(run.updated_at)}</Table.Td>
+                              <Table.Td data-label="Actions" data-column="actions">
+                                <Group gap="xs" wrap="wrap">
                                   <Anchor href={workflowRoute(run.id)} onClick={(event) => handleWorkflowLinkClick(event, run.id)} size="sm">
                                     Open
                                   </Anchor>
@@ -7572,7 +7880,8 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                             </Table.Tr>
                           ))}
                         </Table.Tbody>
-                      </Table>
+                        </Table>
+                      </Table.ScrollContainer>
                     </Stack>
                   </AppSurface>
 
@@ -7615,93 +7924,154 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
               )}
             </Stack>
           ) : (
-            <Grid align="start">
-              <Grid.Col span={{ base: 12, xl: 7 }}>
+            <>
+              <Group className="mdev-workflow-mobile-navigation" gap="xs" grow>
+                <Button size="sm" variant={workflowMobileView === 'controls' ? 'filled' : 'light'} onClick={() => setWorkflowMobileView('controls')}>Controls</Button>
+                <Button size="sm" variant={workflowMobileView === 'sessions' ? 'filled' : 'light'} onClick={() => setWorkflowMobileView('sessions')}>Sessions</Button>
+                <Button size="sm" variant={workflowMobileView === 'events' ? 'filled' : 'light'} onClick={() => setWorkflowMobileView('events')}>Events</Button>
+              </Group>
+              <Grid align="start" className="mdev-workflow-detail-grid" data-mobile-view={workflowMobileView}>
+              <Grid.Col span={{ base: 12, xl: 7 }} className="mdev-workflow-detail-left-column">
                 <Stack
                   ref={workflowDetailContentRef}
+                  className="mdev-workflow-detail-left"
                   style={{
-                    width: '100%'
+                    width: '100%',
+                    height: workflowDetailPanelHeight ?? undefined,
+                    maxHeight: workflowDetailPanelHeight ?? undefined,
+                    minHeight: 0
                   }}
                 >
-                  <AppSurface p="md">
+                  <AppSurface p="md" className="mdev-workflow-operations-surface">
                     {selectedRun ? (
                       <Stack>
-                        <Group justify="space-between">
-                          <Group>
-                            <div>
-                              <Title order={4}>{selectedRun.title}</Title>
-                              <Text c="dimmed">{selectedRun.repo_ref}</Text>
-                            </div>
-                          </Group>
-                          <Badge color={statusColor(selectedRun.status)}>{selectedRun.status}</Badge>
+                        <Group className="mdev-workflow-identity" gap="sm" wrap="nowrap" align="center">
+                          <Title order={4} className="mdev-workflow-identity-title">{selectedRun.title}</Title>
+                          {selectedRun.repo_ref ? (
+                            <Tooltip
+                              position="bottom-start"
+                              withArrow
+                              multiline
+                              withinPortal
+                              label={
+                                <Stack gap={4} style={{ maxWidth: 'min(460px, calc(100vw - 48px))' }}>
+                                  <Text size="xs" style={{ overflowWrap: 'anywhere' }}>{selectedRun.repo_ref}</Text>
+                                  <Text size="xs" c="dimmed">Click to copy</Text>
+                                </Stack>
+                              }
+                            >
+                              <button
+                                type="button"
+                                className="mdev-workflow-repo-path"
+                                aria-label={`Copy repository path: ${selectedRun.repo_ref}`}
+                                onClick={() => void navigator.clipboard.writeText(selectedRun.repo_ref)}
+                              >
+                                <span className="mdev-workflow-repo-path-label">{selectedRun.repo_ref}</span>
+                              </button>
+                            </Tooltip>
+                          ) : null}
                         </Group>
-                        <Stack gap="md">
-                          <Group justify="space-between" align="flex-start" wrap="wrap">
-                            <Group>
-                              <Button leftSection={<IconPlayerPlay size={16} />} onClick={() => void handleStartRun()} loading={busy} disabled={!selectedRunId || !['paused', 'waiting', 'error', 'success', 'complete'].includes(selectedRun?.status ?? '') || isBackendRunLocked}>Run autonomously</Button>
-                              <Button variant="default" leftSection={<IconPlayerPause size={16} />} onClick={() => void handlePauseRun()} loading={pauseRequestBusy} disabled={!canRequestRunPause}>{hasPendingDispositionReview ? 'Pause outcome' : 'Pause after stage'}</Button>
-                              <Button variant="default" leftSection={<IconRefresh size={16} />} onClick={() => selectedRunId && void refreshRunDetails(selectedRunId)}>Refresh run</Button>
-                              <Button variant="default" onClick={() => void handleForceWaitRun()} disabled={!selectedRunId || selectedRun?.status !== 'running'}>Cancel run</Button>
-                            </Group>
-                            <Stack gap={2} align="flex-end">
-                              <Text size="xs" c="dimmed">Created: {formatTimestamp(selectedRun.created_at)}</Text>
-                              <Text size="xs" c="dimmed">Updated: {formatTimestamp(selectedRun.updated_at)}</Text>
-                            </Stack>
-                          </Group>
-                          <Card withBorder>
-                            <Stack gap="md">
-                              <Group justify="space-between" align="center">
-                                <Title order={6}>Workflow controls</Title>
-                              </Group>
-                              <Group>
-                                <Button variant="default" onClick={() => void handleManualPatchStageState()} disabled={!isInteractiveMode || !selectedRunStepId || isBackendRunLocked || hasPendingDispositionReview}>Save stage inputs</Button>
-                                <Button onClick={() => void handleManualRunWithPatchedState()} disabled={!isInteractiveMode || !selectedRunStepId || isBackendRunLocked || hasPendingDispositionReview} loading={manualCapabilityBusy}>Run stage</Button>
-                                <Button variant="light" onClick={() => setRunContextOpen(true)} disabled={!selectedRun}>View run context</Button>
-                              </Group>
-                            </Stack>
-                          </Card>
-                        </Stack>
-                        <Card withBorder>
-                          <Stack gap="md">
-                            <Text fw={600}>Workflow progress</Text>
+                        <Stack gap="sm" className="mdev-workflow-unified-controls">
+                          <div className="mdev-workflow-unified-actions">
+                            <Button className="mdev-workflow-action-auto" leftSection={<IconPlayerPlay size={16} />} onClick={() => void handleStartRun()} loading={busy} disabled={!selectedRunId || !['paused', 'waiting', 'error', 'success', 'complete'].includes(selectedRun?.status ?? '') || isBackendRunLocked}>Run autonomously</Button>
+                            <Button className="mdev-workflow-action-run" variant="light" onClick={() => void handleManualRunWithPatchedState()} disabled={!isInteractiveMode || !selectedRunStepId || isBackendRunLocked || hasPendingDispositionReview} loading={manualCapabilityBusy}>Run stage</Button>
+                            <Button className="mdev-workflow-action-pause" variant="default" leftSection={<IconPlayerPause size={16} />} onClick={() => void handlePauseRun()} loading={pauseRequestBusy} disabled={!canRequestRunPause}>{hasPendingDispositionReview ? 'Pause outcome' : 'Pause after stage'}</Button>
+                            <Button className="mdev-workflow-action-context" variant="default" onClick={() => setRunContextOpen(true)} disabled={!selectedRun}>Run context</Button>
+                            <Button className="mdev-workflow-action-cancel" color="red" variant="subtle" onClick={() => void handleForceWaitRun()} disabled={!selectedRunId || selectedRun?.status !== 'running'}>Cancel run</Button>
+                          </div>
+                          <Box className="mdev-workflow-control-topology">
                             {selectedRunDefinition ? (
-                              <Group gap="sm" wrap="wrap" align="stretch">
+                              <WorkflowTopology
+                                rail
+                                selectedId={selectedRunStepId}
+                                onSelect={handleStageCardClick}
+                                stages={selectedRunDefinition.steps.map((step, index): WorkflowTopologyStage => {
+                                  const currentIndex = selectedRunDefinition.steps.findIndex((item) => item.id === selectedRun?.current_step_id);
+                                  const trail = liveExecutionTrails.filter((item) => item.stepId === step.id).sort((a, b) => b.latestCreatedAt.localeCompare(a.latestCreatedAt))[0];
+                                  const runStatus = (selectedRun?.status ?? '').toLowerCase();
+                                  const trailStatus = (trail?.status ?? '').toLowerCase();
+                                  const runComplete = runStatus === 'complete' || runStatus === 'success' || runStatus === 'completed';
+                                  const current = selectedRun?.current_step_id === step.id;
+                                  const failed = trailStatus.includes('fail') || trailStatus.includes('error') || (current && (runStatus === 'error' || runStatus === 'failed'));
+                                  const complete = !failed && (trailStatus.includes('complet') || trailStatus.includes('success') || (runComplete && (currentIndex < 0 || index <= currentIndex)) || (currentIndex >= 0 && index < currentIndex));
+                                  const running = !complete && !failed && (trail?.isActive || (current && runStatus === 'running'));
+                                  const waiting = !complete && !failed && !running && current;
+                                  return {
+                                    id: step.id,
+                                    label: step.name,
+                                    state: normalizeWorkflowTopologyState(failed ? 'failed' : complete ? 'complete' : running ? 'active' : waiting ? 'waiting' : 'future')
+                                  };
+                                })}
+                              />
+                            ) : null}
+                            {selectedRunDefinition ? (
+                              <Box className="mdev-workflow-progress-source" aria-hidden="true" style={{ display: 'none' }}>
                                   {selectedRunDefinition.steps.map((step, index) => {
-                                    const isCurrent = selectedRun?.current_step_id === step.id;
                                     const currentIndex = selectedRunDefinition.steps.findIndex((item) => item.id === selectedRun?.current_step_id);
-                                    const isCompleted = currentIndex >= 0 && index < currentIndex;
-                                    const isUnknownCurrentStep = Boolean(selectedRun?.current_step_id) && currentIndex < 0;
-                                    const color = isCurrent ? 'blue' : isCompleted ? 'green' : 'gray';
+                                    const trail = liveExecutionTrails.filter((item) => item.stepId === step.id).sort((a, b) => b.latestCreatedAt.localeCompare(a.latestCreatedAt))[0];
+                                    const runStatus = (selectedRun?.status ?? '').toLowerCase();
+                                    const trailStatus = (trail?.status ?? '').toLowerCase();
+                                    const isRunComplete = runStatus === 'complete' || runStatus === 'success';
+                                    const isCurrent = selectedRun?.current_step_id === step.id;
+                                    const isFailed = trailStatus.includes('fail') || trailStatus.includes('error') || (isCurrent && runStatus === 'error');
+                                    const isCompleted = !isFailed && (trailStatus.includes('complet') || trailStatus.includes('success') || (isRunComplete && (currentIndex < 0 || index <= currentIndex)) || (currentIndex >= 0 && index < currentIndex));
+                                    const isRunning = !isCompleted && !isFailed && (trail?.isActive || (isCurrent && runStatus === 'running'));
+                                    const isWaiting = !isCompleted && !isFailed && !isRunning && isCurrent;
+                                    const statusLabel = isFailed ? 'FAILED' : isCompleted ? 'COMPLETE' : isRunning ? 'RUNNING' : isWaiting ? 'WAITING' : 'FUTURE';
+                                    const color = isFailed ? 'red' : isCompleted ? 'green' : isRunning ? 'blue' : isWaiting ? 'yellow' : 'gray';
+                                    const capabilities = trail?.capabilities ?? [];
+                                    const terminalCapability = capabilities.filter((capability) => !capability.isActive && capability.message.trim()).sort((a, b) => b.latestCreatedAt.localeCompare(a.latestCreatedAt))[0];
+                                    const capabilityMessage = terminalCapability?.message?.trim() ?? '';
+                                    const isSelected = selectedRunStepId === step.id;
                                     return (
-                                      <Group key={step.id} gap="sm" wrap="nowrap" align="center">
+                                      <Box key={step.id} className="mdev-workflow-progress-item" data-selected={isSelected} data-status={statusLabel.toLowerCase()}>
                                         <Box
-                                          p="md"
+                                          p="sm"
+                                          className="mdev-workflow-progress-card"
                                           onClick={() => handleStageCardClick(step.id)}
                                           style={{
-                                            minWidth: 180,
-                                            borderRadius: 12,
+                                            minWidth: 0,
+                                            borderRadius: 10,
                                             border: `1px solid var(--mantine-color-${color}-6)`,
-                                            background: isCurrent
-                                              ? 'rgba(34, 139, 230, 0.14)'
-                                              : isCompleted
-                                                ? 'rgba(64, 192, 87, 0.12)'
-                                                : 'rgba(255,255,255,0.02)',
+                                            background: isFailed
+                                              ? 'rgba(250,82,82,0.09)'
+                                              : isRunning
+                                                ? 'rgba(34,139,230,0.12)'
+                                                : isCompleted
+                                                  ? 'rgba(64,192,87,0.08)'
+                                                  : isWaiting
+                                                    ? 'rgba(250,176,5,0.08)'
+                                                    : 'rgba(255,255,255,0.02)',
                                             cursor: 'pointer'
                                           }}
                                         >
-                                          <Stack gap={6}>
-                                            <Badge color={color} variant={isCurrent ? 'filled' : 'light'} style={{ alignSelf: 'flex-start' }}>
-                                              {index + 1}
-                                            </Badge>
-                                            <Text fw={600}>{step.name}</Text>
-                                            <Text size="xs" c="dimmed">{step.automation_mode}</Text>
-                                            <Badge color={color} variant={isCurrent ? 'filled' : 'light'} style={{ alignSelf: 'flex-start' }}>
-                                              {isCurrent ? 'ACTIVE' : isCompleted ? 'DONE' : 'UP NEXT'}
-                                            </Badge>
+                                          <Stack gap={8}>
+                                            <Group justify="space-between" align="center" wrap="nowrap">
+                                              <Badge color={color} variant={isRunning ? 'filled' : 'light'} size="sm" circle>
+                                                {index + 1}
+                                              </Badge>
+                                              <Badge color={color} variant="light" size="xs">
+                                                {statusLabel}
+                                              </Badge>
+                                            </Group>
+                                            <Box>
+                                              <Text fw={600} size="sm" lineClamp={2}>{step.name}</Text>
+                                              <Text size="xs" c="dimmed" lineClamp={1}>{step.automation_mode}</Text>
+                                            </Box>
+                                            {capabilityMessage ? (
+                                              <Text size="xs" c={isFailed ? 'red' : 'dimmed'} lineClamp={2} className="mdev-stage-terminal-message" title={capabilityMessage}>
+                                                {capabilityMessage}
+                                              </Text>
+                                            ) : null}
+                                            {capabilities.length > 0 ? (
+                                              <Group gap={4} justify="space-between" wrap="nowrap">
+                                                <Text size="xs" c="dimmed">{capabilities.filter((capability) => !capability.isActive).length}/{capabilities.length} capabilities</Text>
+                                                {trail?.durationMs != null ? <Text size="xs" c="dimmed">{trail.durationMs < 1000 ? `${Math.round(trail.durationMs)} ms` : `${(trail.durationMs / 1000).toFixed(1)} s`}</Text> : null}
+                                              </Group>
+                                            ) : null}
                                           </Stack>
                                         </Box>
-                                        {index < selectedRunDefinition.steps.length - 1 ? <Text c="dimmed" fw={700}>→</Text> : null}
-                                      </Group>
+                                      </Box>
                                     );
                                   })}
                                   {Boolean(selectedRun?.current_step_id) && selectedRunDefinition.steps.findIndex((item) => item.id === selectedRun.current_step_id) < 0 ? (
@@ -7709,25 +8079,26 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                                       Current step id: {selectedRun.current_step_id}
                                     </Alert>
                                   ) : null}
-                                </Group>
+                                </Box>
                             ) : (
                               <Text c="dimmed">The selected run is not linked to a loaded template.</Text>
                             )}
-                          </Stack>
-                        </Card>
+                          </Box>
+                        </Stack>
                       </Stack>
                     ) : (
                       <Text c="dimmed">No workflow selected.</Text>
                     )}
                   </AppSurface>
 
-                  <AppSurface p="md">
-                    <Stack>
-                      <Grid align="stretch">
-                        <Grid.Col span={{ base: 12, xl: 4 }}>
-                          <Stack>
+                  <AppSurface p="md" className="mdev-workflow-stage-surface mdev-workflow-integrated-inputs">
+                    <Stack className="mdev-stage-workspace">
+                      <Grid align="stretch" className="mdev-stage-workspace-grid">
+                        <Grid.Col span={{ base: 12, xl: 4 }} className="mdev-stage-inputs-column">
+                          <Stack className="mdev-workflow-stage-controls">
                             {pendingDispositionReview && pendingDispositionReview.stageId === selectedWorkflowStep?.id ? (
-                              <Card withBorder>
+                              <>
+                                <Card withBorder>
                                 <Stack gap="sm">
                                   <Alert color="yellow" title="User input required">
                                     <Text size="sm">
@@ -7774,6 +8145,14 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                                   </Group>
                                 </Stack>
                               </Card>
+                              {selectedWorkflowStep?.step_type === 'qa' ? (
+                                <DeployQARuntime
+                                  runId={selectedRunId}
+                                  step={selectedWorkflowStep}
+                                  disabled={isBackendRunLocked}
+                                />
+                              ) : null}
+                            </>
                             ) : !inferenceRequiredForSelectedStep || !inferenceRequiresConnection || inferenceReady ? (
                               <>
                                 {selectedWorkflowStep?.step_type === 'sap_import' ? (
@@ -7802,7 +8181,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                                 ) : selectedWorkflowStep?.step_type === 'sap_export' ? (
                                   <SapExportStageInputsPanel
                                     selectedWorkflowStep={selectedWorkflowStep ?? null}
-                                    repoRef={selectedRun?.repo_ref ?? ''}
+                                    runId={selectedRunId}
                                     onPatchSelectedStepConfig={patchSelectedStepDescriptorField}
                                   />
                                 ) : (
@@ -7810,6 +8189,11 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                                     descriptor={selectedStageDescriptor}
                                     selectedWorkflowStep={selectedWorkflowStep ?? null}
                                     selectedRunId={selectedRunId}
+                                    runtimeInferenceSettings={(
+                                      (selectedRun?.context?.workflow_engine as Record<string, unknown> | undefined)
+                                        ?.stage_inference_settings as Record<string, Record<string, unknown>> | undefined
+                                    )?.[selectedWorkflowStep?.id ?? '']}
+                                    onSaveInferenceSettings={saveSelectedStageInferenceSettings}
                                     onOpenDeployQA={() => setDeployQAOpen(true)}
                                     repoFragmentSummary={repoFragmentSummary}
                                     stageApplyError={stageApplyError}
@@ -7843,8 +8227,8 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                             ) : null}
                           </Stack>
                         </Grid.Col>
-                        <Grid.Col span={{ base: 12, xl: 8 }} style={{ display: 'flex' }}>
-                          <Box style={{ flex: 1 }}>
+                        <Grid.Col span={{ base: 12, xl: 8 }} className="mdev-stage-history-column mdev-workflow-session-panel" style={{ display: 'flex' }}>
+                          <Box className="mdev-stage-history-content" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
                             {showStageStream ? <StageStreamPanel renderStageStreamPanel={renderStageStreamPanel} /> : null}
                           </Box>
                         </Grid.Col>
@@ -7859,11 +8243,16 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
 
                 <Grid.Col
                   span={{ base: 12, xl: 5 }}
+                  className="mdev-workflow-events-panel"
                   style={{
                     height: workflowDetailPanelHeight ?? undefined,
-                    minHeight: 320,
+                    minHeight: workflowDetailPanelHeight === null ? 0 : 240,
+                    maxHeight: workflowDetailPanelHeight ?? undefined,
                     display: 'flex',
-                    overflow: 'hidden'
+                    flexDirection: 'column',
+                    alignSelf: 'start',
+                    overflow: 'hidden',
+                    minWidth: 0
                   }}
                 >
                   <AppSurface
@@ -7877,100 +8266,104 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                     }}
                   >
                     <Stack h="100%" gap="sm" style={{ minHeight: 0, flex: 1 }}>
-                      <Group justify="space-between" style={{ flexShrink: 0 }}>
-                        <Group gap="xs">
-                          <Title order={5}>Live workflow events</Title>
-                          <Badge color={eventStreamStatus.color} variant="light">Stream {eventStreamStatus.label}</Badge>
+                      <Box className="mdev-workflow-events-header mdev-replay-toolbar" style={{ flexShrink: 0 }}>
+                        <Group gap="xs" wrap="wrap" className="mdev-replay-toolbar-title">
+                          <Title order={5}>Event replay</Title>
+                          <Badge color={eventStreamStatus.color} variant="light" size="sm">{eventStreamStatus.label}</Badge>
                         </Group>
-                        <Group gap="xs" align="center">
-                <Text size="xs" c="dimmed">Event window
-                </Text>
-                <Select
-                  value={String(eventWindow)}
-                  onChange={(value) => {
-                    const next = Number(value);
-                    if (Number.isFinite(next) && next > 0) {
-                      setEventWindow(next);
-                    }
-                  }}
-                  data={['20', '50', '100', '200']}
-                  allowDeselect={false}
-                  size="xs"
-                  w={82}
-                />
-              </Group>
-              <Button
-                size="xs"
-                variant="light"
-                leftSection={<IconRefresh size={14} />}
-                onClick={() => {
-                  if (!selectedRunId) return;
-                  void Promise.all([
-                    hydrateWorkflowEventsFromHistory(selectedRunId, eventWindow),
-                    hydrateRuntimeProjection(selectedRunId, eventWindow)
-                  ]);
-                }}
-              >
-                Refresh events</Button>
-                      </Group>
+                        <Group gap="xs" wrap="wrap" className="mdev-replay-toolbar-actions">
+                          <Text size="xs" c="dimmed">Events</Text>
+                          <Select
+                            aria-label="Event window"
+                            value={String(eventWindow)}
+                            onChange={(value) => {
+                              const next = Number(value);
+                              if (Number.isFinite(next) && next > 0) setEventWindow(next);
+                            }}
+                            data={['20', '50', '100', '200']}
+                            allowDeselect={false}
+                            size="xs"
+                            w={76}
+                          />
+                          <Tooltip label="Refresh workflow events">
+                            <ActionIcon
+                              aria-label="Refresh workflow events"
+                              size="lg"
+                              variant="light"
+                              onClick={() => {
+                                if (!selectedRunId) return;
+                                void Promise.all([
+                                  hydrateWorkflowEventsFromHistory(selectedRunId, eventWindow),
+                                  hydrateRuntimeProjection(selectedRunId, eventWindow)
+                                ]);
+                              }}
+                            >
+                              <IconRefresh size={16} />
+                            </ActionIcon>
+                          </Tooltip>
+                        </Group>
+                      </Box>
                       <ScrollArea
                         type="auto"
                         offsetScrollbars
-                        style={{ flex: 1, minHeight: 0 }}
+                        className="mdev-workflow-events-scroll"
+                        style={{ flex: '1 1 auto', minHeight: 0, minWidth: 0, overflow: 'hidden' }}
                       >
                         {liveExecutionTrails.length > 0 ? (
-                          <Stack gap="xs" pr="xs">
+                          <Stack gap="xs" px="sm">
                             {liveExecutionTrails.map((trail, index) => {
                             const trailExpanded = isLiveExecutionExpanded(trail);
                             return (
                               <Box
                                 key={trail.key}
                                 p="sm"
+                                className="mdev-workflow-event-card mdev-replay-stage"
+                                data-replay-tone={executionPresentation(trail.status).tone}
                                 style={{
-                                  border: `1px solid var(--mantine-color-${executionPresentation(trail.status).tone}-4)`,
-                                  borderRadius: 10,
-                                  background: trail.isCurrent
-                                    ? 'rgba(34, 139, 230, 0.08)'
-                                    : trail.isActive
-                                      ? 'rgba(250, 176, 5, 0.08)'
-                                      : executionPresentation(trail.status).tone === 'green'
-                                        ? 'rgba(64, 192, 87, 0.08)'
-                                        : executionPresentation(trail.status).tone === 'red'
-                                          ? 'rgba(250, 82, 82, 0.08)'
-                                          : executionPresentation(trail.status).tone === 'yellow'
-                                            ? 'rgba(250, 176, 5, 0.08)'
-                                            : 'rgba(255,255,255,0.02)'
+                                  border: '1px solid var(--mantine-color-default-border)',
+                                  borderLeft: `3px solid var(--mantine-color-${executionPresentation(trail.status).tone}-5)`,
+                                  borderRadius: 8,
+                                  background: 'var(--mantine-color-body)'
                                 }}
                               >
-                                <Group justify="space-between" align="center" wrap="nowrap">
-                                  <Group gap="xs" wrap="wrap" style={{ flex: 1 }}>
-                                    <Badge color={executionPresentation(trail.status).tone}>
+                                <Group justify="space-between" align="center" wrap="wrap" className="mdev-live-execution-header mdev-replay-stage-header">
+                                  <Group gap="xs" wrap="wrap" className="mdev-live-execution-identity" style={{ flex: '1 1 180px', minWidth: 0 }}>
+                                    <Text fw={650} size="sm" className="mdev-replay-stage-title">
+                                      {trail.stepId === '__ungrouped__'
+                                        ? 'Workflow'
+                                        : trail.stepId.replace(/-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, '').replace(/[_-]+/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase())}
+                                    </Text>
+                                    <Badge color={executionPresentation(trail.status).tone} variant="filled" size="sm">
                                       {executionPresentation(trail.status).label}
                                     </Badge>
-                                    <Badge variant="light">{trail.stepId !== '__ungrouped__' ? trail.stepId : trail.label}</Badge>
+                                    <Text size="xs" c="dimmed">{trail.capabilities.length} capabilities</Text>
                                   </Group>
-                                  <Group gap="md" align="center" wrap="nowrap">
-                                    <Stack gap={0} align="flex-end">
-                                      <Text size="sm" fw={600}>{formatTimestamp(trail.latestCreatedAt)}</Text>
-                                      <Text size="sm" fw={600}>{formatDurationMs(trail.durationMs, null, null)}</Text>
-                                    </Stack>
-                                    <Button
-                                      size="xs"
-                                      variant="subtle"
-                                      onClick={() => {
-                                        toggleLiveExecutionExpanded(trail);
-                                        if (!trailExpanded) {
-                                          void ensureLiveExecutionChainLoaded(trail);
-                                        }
-                                      }}
-                                    >
-                                      {trailExpanded ? 'Collapse execution' : 'Expand execution'}
-                                    </Button>
+                                  <Group gap="sm" align="center" wrap="wrap" className="mdev-live-execution-meta">
+                                    <Group gap="xs" wrap="wrap" className="mdev-live-execution-time">
+                                      <Text size="xs" c="dimmed" className="mdev-replay-stage-time">{formatTimestamp(trail.latestCreatedAt)}</Text>
+                                      {trail.durationMs !== null ? (
+                                        <Text size="xs" c="dimmed">{formatDurationMs(trail.durationMs, null, null)}</Text>
+                                      ) : null}
+                                    </Group>
+                                    <Tooltip label={trailExpanded ? 'Collapse stage' : 'Expand stage'}>
+                                      <ActionIcon
+                                        size="lg"
+                                        variant="subtle"
+                                        aria-label={trailExpanded ? 'Collapse stage' : 'Expand stage'}
+                                        aria-expanded={trailExpanded}
+                                        onClick={() => {
+                                          toggleLiveExecutionExpanded(trail);
+                                          if (!trailExpanded) void ensureLiveExecutionChainLoaded(trail);
+                                        }}
+                                      >
+                                        {trailExpanded ? <IconChevronDown size={18} /> : <IconChevronRight size={18} />}
+                                      </ActionIcon>
+                                    </Tooltip>
                                   </Group>
                                 </Group>
                                 {trailExpanded ? (
                                   <Stack gap="xs" mt="sm">
-                                    <Divider label="Capabilities" labelPosition="left" />
+                                    <Divider my={2} />
 
                                     {(() => {
                                       const capabilityCards = trail.capabilities;
@@ -7983,45 +8376,52 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                                           <Box
                                             key={capability.key}
                                             p="sm"
+                                            className="mdev-workflow-event-card mdev-workflow-event-details mdev-replay-capability"
+                                            data-replay-tone={executionPresentation(capability.status).tone}
+                                            data-replay-running={capability.isActive && executionPresentation(capability.status).status === 'running' ? 'true' : 'false'}
                                             style={{
-                                              ...livePulseStyle(capability.isActive, capability.isNew),
-                                              border: `1px solid var(--mantine-color-${executionPresentation(capability.status).tone}-4)`,
-                                              borderRadius: 8,
-                                              background: capability.isActive
-                                                ? 'rgba(34, 139, 230, 0.08)'
-                                                : executionPresentation(capability.status).tone === 'green'
-                                                  ? 'rgba(64, 192, 87, 0.08)'
-                                                  : executionPresentation(capability.status).tone === 'red'
-                                                    ? 'rgba(250, 82, 82, 0.08)'
-                                                    : executionPresentation(capability.status).tone === 'yellow'
-                                                      ? 'rgba(250, 176, 5, 0.08)'
-                                                      : 'rgba(255,255,255,0.02)'
+                                              position: 'relative',
+                                              border: '1px solid var(--mantine-color-default-border)',
+                                              borderRadius: 6,
+                                              background: 'var(--mantine-color-default-hover)'
                                             }}
                                           >
-                                            <Box style={liveProgressBar(capability.isActive, executionPresentation(capability.status).tone)} />
-                                            <Group justify="space-between" align="flex-start" wrap="nowrap" style={{ position: 'relative', zIndex: 1 }}>
-                                              <Group align="flex-start" justify="space-between" wrap="nowrap" style={{ flex: 1 }}>
-                                                <Stack gap={4} style={{ flex: 1 }}>
-                                                  <Group gap="xs" wrap="wrap">
-                                                    <Badge color={executionPresentation(capability.status).tone}>{executionPresentation(capability.status).label}</Badge>
-                                                    <Badge variant="light">{capability.name}</Badge>
-                                                    <Text size="xs" c="dimmed">events {capability.eventCount}</Text>
+                                            <Box style={{ position: 'absolute', insetInlineStart: 0, top: 0, bottom: 0, width: 2, background: `var(--mantine-color-${executionPresentation(capability.status).tone}-5)` }} />
+                                            <Group justify="space-between" align="flex-start" wrap="wrap" className="mdev-live-capability-header" style={{ position: 'relative', zIndex: 1 }}>
+                                              <Group align="flex-start" justify="space-between" wrap="wrap" className="mdev-live-capability-content" style={{ flex: '1 1 100%', minWidth: 0 }}>
+                                                <Stack gap={4} className="mdev-live-capability-summary">
+                                                  <Group gap="xs" wrap="wrap" className="mdev-live-capability-badges">
+                                                    <Text size="sm" fw={600}>{capability.name}</Text>
+                                                    <Badge color={executionPresentation(capability.status).tone} variant="filled" size="sm">{executionPresentation(capability.status).label}</Badge>
+                                                    <Text size="xs" c="dimmed">{capability.eventCount} events</Text>
                                                   </Group>
-                                                  <Text size="sm">{capability.message}</Text>
+                                                  <Text size="sm" className="mdev-live-capability-message">{capability.message}</Text>
                                                 </Stack>
-                                                <Stack gap={2} align="flex-end" style={{ minWidth: 220 }}>
-                                                  <Text size="sm" fw={600}>{capability.startedAtText}</Text>
-                                                  <Text size="sm" fw={600}>{capability.isActive ? formatDuration(capability.startedAtRaw ?? capability.latestCreatedAt, new Date(liveNow).toISOString()) : capability.durationText}</Text>
-                                                </Stack>
+                                                <Group gap="xs" wrap="wrap" className="mdev-live-capability-time" style={{ minWidth: 0, flex: '0 1 auto', maxWidth: '100%' }}>
+                                                  <Text size="xs" c="dimmed">{capability.startedAtText}</Text>
+                                                  <Text size="xs" c="dimmed">{capability.isActive ? formatDuration(capability.startedAtRaw ?? capability.latestCreatedAt, new Date(liveNow).toISOString()) : capability.durationText}</Text>
+                                                </Group>
                                               </Group>
-                                              <Button size="xs" variant="subtle" onClick={() => toggleLiveEventExpanded(capability.key)}>
-                                                {eventExpanded ? 'Hide raw JSON' : 'Show raw JSON'}
-                                              </Button>
+                                              <Tooltip label={eventExpanded ? 'Collapse capability' : 'Expand capability'}>
+                                                <ActionIcon
+                                                  size="lg"
+                                                  variant="subtle"
+                                                  className="mdev-live-capability-action"
+                                                  aria-label={eventExpanded ? 'Collapse capability' : 'Expand capability'}
+                                                  aria-expanded={eventExpanded}
+                                                  onClick={() => toggleLiveEventExpanded(capability.key)}
+                                                >
+                                                  {eventExpanded ? <IconChevronDown size={17} /> : <IconChevronRight size={17} />}
+                                                </ActionIcon>
+                                              </Tooltip>
                                             </Group>
                                             {eventExpanded ? (
-                                              <ScrollArea mt="sm" offsetScrollbars>
-                                                <Code block>{JSON.stringify(capabilityIoPayload(capability), null, 2)}</Code>
-                                              </ScrollArea>
+                                              <Box className="mdev-replay-capability-details" mt="sm" pt="sm">
+                                                <Text size="xs" fw={600} c="dimmed" mb="xs">Capability details</Text>
+                                                <ScrollArea type="auto" offsetScrollbars>
+                                                  <Code block>{JSON.stringify(capabilityIoPayload(capability), null, 2)}</Code>
+                                                </ScrollArea>
+                                              </Box>
                                             ) : null}
                                           </Box>
                                         );
@@ -8035,42 +8435,67 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                           </Stack>
                         ) : null}
                         {liveExecutionTrails.length === 0 ? (
-                          <Text c="dimmed">No live executions yet.</Text>
+                          <Text c="dimmed" size="sm" ta="center" py="xl">No workflow events yet.</Text>
                         ) : null}
                       </ScrollArea>
                     </Stack>
                   </AppSurface>
                 </Grid.Col>
               </Grid>
-            )}
+            </>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
           </Stack>
 
         <Modal
           opened={repoContextConfigOpen}
           onClose={() => setRepoContextConfigOpen(false)}
-          title="Repo fragment"
-          size="min(1600px, calc(100vw - 64px))"
+          title="Context exporter"
+          size="min(1600px, calc(100vw - 16px))"
           centered
           padding="md"
           zIndex={300}
           withCloseButton
+          classNames={{ body: 'mdev-context-export-body' }}
           styles={{
-            body: { paddingTop: 0, height: 'calc(100vh - 140px)' },
-            content: { background: 'var(--mantine-color-body)', maxHeight: 'calc(100vh - 32px)' }
+            body: { paddingTop: 0, height: 'calc(100dvh - 140px)' },
+            content: { background: 'var(--mantine-color-body)', maxHeight: 'calc(100dvh - 16px)' }
           }}
         >
-          <Group h="100%" align="stretch" wrap="nowrap" gap="lg">
-            <ScrollArea style={{ flex: '0 0 430px' }} offsetScrollbars>
-              <Stack gap="md" pr="sm">
+          {repoContextConfigOpen && <ContextExporter
+            key={`${view}:${selectedRun?.id ?? ''}:${selectedRunStepId ?? ''}`}
+            runId={view !== 'builder' ? selectedRun?.id ?? null : null}
+            stepId={view !== 'builder' ? selectedRunStepId : null}
+            initialSelection={(() => {
+              const engine = (selectedRun?.context?.workflow_engine ?? {}) as Record<string, unknown>;
+              const globals = (engine.global_state ?? {}) as Record<string, unknown>;
+              const capabilities = (globals.capabilities ?? {}) as Record<string, unknown>;
+              const exporter = (capabilities.context_export ?? {}) as Record<string, unknown>;
+              const selections = (exporter.provider_selections ?? {}) as Record<string, unknown>;
+              const stage = (selections[selectedRunStepId ?? ''] ?? {}) as Record<string, unknown>;
+              return stage.sap;
+            })()}
+            gitRef={stageRepoContextGitRef}
+            disabled={view !== 'builder' && isBackendRunLocked}
+            Browser={SapImportObjectBrowserPanel}
+            onCancel={() => setRepoContextConfigOpen(false)}
+            onSave={handleSaveBuilderRepoContext}
+          >
+          <Group className="mdev-context-export-layout" h="100%" align="stretch" wrap="nowrap" gap="lg">
+            <ScrollArea className="mdev-context-export-settings" style={{ flex: '0 0 430px', minWidth: 0 }} offsetScrollbars>
+              <Stack gap="md" pr="sm" style={{ minWidth: 0 }}>
                 <TextInput label="Git ref" value={stageRepoContextGitRef} onChange={(event) => setStageRepoContextGitRef(event.currentTarget.value)} placeholder="WORKTREE" />
-                <SimpleGrid cols={2}>
+                <SimpleGrid className="mdev-context-export-options" cols={{ base: 1, sm: 2 }}>
                   <Switch label="Skip binary" checked={stageRepoContextSkipBinary} onChange={(event) => setStageRepoContextSkipBinary(event.currentTarget.checked)} />
                   <Switch label="Skip .gitignore" checked={stageRepoContextSkipGitignore} onChange={(event) => setStageRepoContextSkipGitignore(event.currentTarget.checked)} />
                   <Switch label="Include staged diff" checked={stageRepoContextIncludeStagedDiff} onChange={(event) => setStageRepoContextIncludeStagedDiff(event.currentTarget.checked)} />
                   <Switch label="Include unstaged diff" checked={stageRepoContextIncludeUnstagedDiff} onChange={(event) => setStageRepoContextIncludeUnstagedDiff(event.currentTarget.checked)} />
                 </SimpleGrid>
                 <Switch label="Inline repo context in prompt instead of uploading attachment" checked={stageRepoContextInlinePrompt} onChange={(event) => setStageRepoContextInlinePrompt(event.currentTarget.checked)} />
-                <Group gap="xs">
+                <Group className="mdev-context-export-actions" gap="xs" wrap="wrap">
                   <Button
                     size="xs"
                     variant="light"
@@ -8109,15 +8534,12 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                 <Textarea label="Exclude files" minRows={6} value={stageRepoContextExcludeFilesText} onChange={(event) => setStageRepoContextExcludeFilesText(event.currentTarget.value)} placeholder={"api/Cargo.lock\nweb/package-lock.json"} />
                 <Textarea label="Exclude regex" minRows={5} value={stageRepoContextExcludeRegexText} onChange={(event) => setStageRepoContextExcludeRegexText(event.currentTarget.value)} placeholder={"^generated/\n\\.snapshot$"} />
                 <Textarea label="Include override regex" minRows={4} value={stageRepoContextIncludeOverrideRegexText} onChange={(event) => setStageRepoContextIncludeOverrideRegexText(event.currentTarget.value)} placeholder={"^api/Cargo\\.lock$"} />
-                <Group justify="flex-end">
-                  <Button size="xs" variant="default" onClick={() => setRepoContextConfigOpen(false)}>Cancel</Button>
-                  <Button size="xs" onClick={handleSaveBuilderRepoContext}>Save</Button>
-                </Group>
+
               </Stack>
             </ScrollArea>
-            <Stack gap="sm" style={{ flex: 1, minWidth: 0 }}>
-              <Group justify="space-between">
-                <Group gap="xs">
+            <Stack className="mdev-context-export-tree-panel" gap="sm" style={{ flex: 1, minWidth: 0 }}>
+              <Group justify="space-between" wrap="wrap" gap="xs">
+                <Group gap="xs" wrap="wrap">
                   <Badge color="green" variant="light">Included</Badge>
                   <Badge color="red" variant="light">Excluded</Badge>
                   <Badge color="gray" variant="outline">Not selected</Badge>
@@ -8128,7 +8550,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
                 <Group><Loader size="sm" /><Text size="sm">Scanning repository…</Text></Group>
               ) : (
                 <ContextExportTree
-                  entries={treeRootData?.entries ?? []}
+                  entries={(treeRootData?.entries ?? []).filter(entry => { const path = entry.path.replace(/\\/g, '/').replace(/^\.\//, ''); return path !== 'sap_adt' && !path.startsWith('sap_adt/'); })}
                   includeDirectories={Array.from(selectedRepoDirs)}
                   includeFiles={selectedRepoPaths}
                   excludeDirectories={stageRepoContextExcludeDirectoriesText.split('\n').map((item) => item.trim()).filter(Boolean)}
@@ -8141,6 +8563,7 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
               )}
             </Stack>
           </Group>
+          </ContextExporter>}
         </Modal>
 
         <PlannerModal
@@ -8497,22 +8920,21 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
           <Stack gap="md">
             <Group justify="space-between" align="center">
               <Group gap="xs">
-                <Badge variant="light">{previewViewerMode === 'stream' && modelHistoryTurns.length > 0 ? `${groupModelIoExchanges(modelHistoryTurns).length.toLocaleString()} exchanges` : previewViewerContent ? `${previewViewerContent.length.toLocaleString()} chars` : 'empty'}</Badge>
+                <Badge variant="light">{previewViewerMode === 'stream' ? 'Transcript' : previewViewerContent ? `${previewViewerContent.length.toLocaleString()} chars` : 'empty'}</Badge>
                 <Text size="sm" c="dimmed">Wrapped and formatted for review</Text>
               </Group>
-              <Button size="xs" variant="light" onClick={() => { void navigator.clipboard.writeText(previewViewerContent); }} disabled={!previewViewerContent.trim()}>
-                {previewViewerMode === 'stream' ? 'Copy stream' : previewViewerMode === 'prompt' ? 'Copy prompt' : 'Copy response'}
+              <Button size="xs" variant="light" onClick={() => { void navigator.clipboard.writeText(previewViewerContent); }} disabled={previewViewerMode === 'stream' || !previewViewerContent.trim()}>
+                {previewViewerMode === 'stream' ? 'Transcript' : previewViewerMode === 'prompt' ? 'Copy prompt' : 'Copy response'}
               </Button>
             </Group>
             <Box p="lg" style={{ border: '1px solid var(--mantine-color-dark-4)', borderRadius: 12, background: 'linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01))' }}>
               <ScrollArea h="82vh" offsetScrollbars>
                 <Box maw={920} mx="auto">
                   {previewViewerMode === 'stream' ? (
-                    <ModelHistoryContent
-                      turns={modelHistoryTurns}
-                      fallbackInput={composedInferencePrompt}
-                      fallbackOutput={inferenceResponse}
-                      emptyText="No stage stream yet."
+                    <ModelHistoryTranscript
+                      runId={selectedRunId}
+                      emptyText="No recorded model invocations"
+                      showHeader={false}
                     />
                   ) : (
                     <MarkdownPreviewContent
@@ -8618,12 +9040,41 @@ function renderPreviewPanel(title: string, content: string, emptyText: string, m
           </Stack>
         </Modal>
 
-        <Modal opened={!!pendingStageSelectionId} onClose={() => setPendingStageSelectionId(null)} title="Move to stage" centered>
-          <Stack gap="md">
-            <Text>
+        <Modal
+          opened={!!pendingStageSelectionId}
+          onClose={() => setPendingStageSelectionId(null)}
+          title="Move to stage"
+          centered
+          withinPortal
+          size="min(420px, calc(100dvw - 32px))"
+          classNames={{ root: 'mdev-stage-selection-modal', inner: 'mdev-stage-selection-modal-inner', content: 'mdev-stage-selection-modal-content', body: 'mdev-stage-selection-modal-body' }}
+          styles={{
+            inner: {
+              position: 'fixed',
+              inset: 0,
+              width: '100%',
+              maxWidth: '100dvw',
+              height: '100dvh',
+              padding: '16px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              boxSizing: 'border-box'
+            },
+            content: {
+              width: 'min(420px, calc(100dvw - 32px))',
+              maxWidth: '100%',
+              minWidth: 0,
+              margin: 0,
+              boxSizing: 'border-box'
+            }
+          }}
+        >
+          <Stack gap="md" className="mdev-stage-selection-modal-layout">
+            <Text className="mdev-stage-selection-modal-message">
               Move this run to {pendingStageSelection?.name ?? pendingStageSelectionId ?? 'the selected stage'}?
             </Text>
-            <Group justify="flex-end">
+            <Group justify="flex-end" gap="sm" className="mdev-stage-selection-modal-actions">
               <Button variant="default" onClick={() => setPendingStageSelectionId(null)}>Cancel</Button>
               <Button onClick={() => void confirmStageSelection()} loading={manualCapabilityBusy} disabled={isBackendRunLocked}>Confirm</Button>
             </Group>

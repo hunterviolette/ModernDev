@@ -116,6 +116,9 @@ async fn get_workflow_context_export_summary(
         object.insert("repo_ref".to_string(), Value::String(scope.repo_ref.clone()));
     }
 
+    let global = crate::development::hooks::global_state(&scope.run).map_err(internal)?;
+    payload["excluded_provider_roots"] = json!(crate::development::hooks::active_context_roots(&global));
+
     let included_file_count = tokio::task::spawn_blocking(move || {
         context_export::resolve_context_export_file_count(payload)
     })

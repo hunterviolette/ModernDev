@@ -1,13 +1,13 @@
-pub mod adapter;
+pub(crate) use crate::browser_runtime as adapter;
 pub mod ports;
 
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use sqlx::Row;
+use tokio_util::sync::CancellationToken;
 
-use super::{prompting::ModelInput, BrowserConfig, BrowserProbeResult, InferenceConfig};
+use super::{prompting::ModelInput, BrowserConfig, BrowserProbeResult};
 use super::session::{InferenceSession, ResolvedInferenceRoute};
 use super::transport::{InferenceTransportAdapter, InferenceTransportExecution};
 use super::super::registry::{find_result, CapabilityContext, CapabilityResult};
@@ -132,6 +132,7 @@ fn wait_for_browser_chat_ready(browser: &mut BrowserConfig, target_url: &str) ->
     let mut last_probe: Option<BrowserProbeResult> = None;
 
     loop {
+
         match adapter::probe(browser) {
             Ok(probe) => {
                 if probe.ready && browser_probe_url_matches(&probe.url, target_url) {
@@ -225,59 +226,11 @@ fn append_repo_context_prompt(prompt: &mut String, context_text: &str) {
 }
 
 
-async fn load_app_settings_value(ctx: &CapabilityContext<'_>) -> Result<Value> {
-    let row = sqlx::query("SELECT settings_json FROM app_settings WHERE id = ?")
-        .bind("global")
-        .fetch_optional(&ctx.state.db)
-        .await?;
-
-    let value = match row {
-        Some(row) => serde_json::from_str::<Value>(row.get::<String, _>("settings_json").as_str())
-            .unwrap_or_else(|_| json!({})),
-        None => json!({}),
-    };
-
-    Ok(value)
-}
-
-fn apply_app_browser_defaults(inference_cfg: &mut InferenceConfig, app_settings: &Value) {
-    let browser_defaults = app_settings
-        .get("browser")
-        .and_then(Value::as_object);
-
-    let Some(browser_defaults) = browser_defaults else {
-        return;
-    };
-
-    if inference_cfg.browser.edge_executable.trim().is_empty() {
-        if let Some(value) = browser_defaults.get("edge_executable_path").and_then(Value::as_str) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                inference_cfg.browser.edge_executable = trimmed.to_string();
-            }
+fn apply_inference_browser_target(config: &mut BrowserConfig, settings: &Value) {
+    if config.target_url.trim().is_empty() {
+        if let Some(value) = settings.get("default_inference_browser_url").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) {
+            config.target_url = value.to_owned();
         }
-    }
-
-    if inference_cfg.browser.cdp_url.trim().is_empty() {
-        if let Some(value) = browser_defaults.get("default_cdp_url").and_then(Value::as_str) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                inference_cfg.browser.cdp_url = trimmed.to_string();
-            }
-        }
-    }
-
-    if inference_cfg.browser.target_url.trim().is_empty() {
-        if let Some(value) = browser_defaults.get("default_inference_browser_url").and_then(Value::as_str) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                inference_cfg.browser.target_url = trimmed.to_string();
-            }
-        }
-    }
-
-    if let Some(value) = browser_defaults.get("launch_on_connect").and_then(Value::as_bool) {
-        inference_cfg.browser.auto_launch_edge = value;
     }
 }
 
@@ -288,13 +241,16 @@ pub async fn execute(
     input: &ModelInput,
 ) -> Result<InferenceTransportExecution> {
     let mut inference_cfg = route.config.clone();
+    ctx.ensure_active()?;
+    let response_timeout_ms = super::stage_support::inference_timeout_seconds(ctx.step, ctx.local_state)? * 1_000;
     let recover_stale_session = matches!(
         route.config.lifecycle,
         super::InferenceSessionLifecycle::Persistent
     );
 
-    let app_settings = load_app_settings_value(ctx).await.unwrap_or_else(|_| json!({}));
-    apply_app_browser_defaults(&mut inference_cfg, &app_settings);
+    let app_settings = crate::routes::settings::load_app_settings(ctx.state).await.map_err(|(_, error)| anyhow!(error))?;
+    crate::browser_registry::apply_app_browser_defaults(&mut inference_cfg.browser, &app_settings.browser);
+    apply_inference_browser_target(&mut inference_cfg.browser, &app_settings.browser);
     if inference_cfg.browser.profile.trim().is_empty() || inference_cfg.browser.profile.trim() == "default" || inference_cfg.browser.profile.trim() == "auto" {
         inference_cfg.browser.profile = format!("inference-{}", route.name);
     }
@@ -327,9 +283,14 @@ pub async fn execute(
     };
     inference_cfg.browser.target_url = target_url.clone();
 
+    ctx.ensure_active()?;
+    let attachment_cancellation = ctx.cancellation.clone();
     let (browser, session_id) = tokio::task::spawn_blocking({
         let mut browser = inference_cfg.browser.clone();
         move || {
+            if attachment_cancellation.is_cancelled() {
+                return Err(anyhow!("workflow execution was cancelled"));
+            }
             let session_id = ensure_live_browser_session(&mut browser)?;
             Ok::<_, anyhow::Error>((browser, session_id))
         }
@@ -370,6 +331,8 @@ pub async fn execute(
     let input_text = input.text.clone();
     let blocking_target_url = target_url.clone();
     let blocking_session_id = session_id.clone();
+    ctx.ensure_active()?;
+    let blocking_cancellation = ctx.cancellation.clone();
 
     let blocking_result = tokio::task::spawn_blocking(move || -> Result<_> {
         let current_probe = adapter::probe(&mut inference_cfg.browser).ok();
@@ -457,20 +420,21 @@ pub async fn execute(
             }
         }
 
-        let result = match adapter::send_chat_and_wait_with_pasted_context(
+        let setup_timeout_ms = inference_cfg.browser.response_timeout_ms;
+        inference_cfg.browser.response_timeout_ms = response_timeout_ms;
+        let result = match adapter::send_chat_and_wait_with_pasted_context_cancelable(
             &mut inference_cfg.browser,
             input_text.as_str(),
             pasted_context_text.as_deref(),
+            Some(&blocking_cancellation),
         ) {
             Ok(result) => result,
             Err(err) if is_stale_session_error(&err) => {
                 if !recover_stale_session {
                     return Err(err);
                 }
-                if !recover_stale_session {
-                    return Err(err);
-                }
 
+                inference_cfg.browser.response_timeout_ms = setup_timeout_ms;
                 inference_cfg.browser.session_id = None;
                 ensure_live_browser_session(&mut inference_cfg.browser)?;
 
@@ -497,15 +461,18 @@ pub async fn execute(
                     }
                 }
 
-                adapter::send_chat_and_wait_with_pasted_context(
+                inference_cfg.browser.response_timeout_ms = response_timeout_ms;
+                adapter::send_chat_and_wait_with_pasted_context_cancelable(
                     &mut inference_cfg.browser,
                     input_text.as_str(),
                     pasted_context_text.as_deref(),
+                    Some(&blocking_cancellation),
                 )?
             }
             Err(err) => return Err(err),
         };
 
+        inference_cfg.browser.response_timeout_ms = setup_timeout_ms;
         let probe = match adapter::probe(&mut inference_cfg.browser) {
             Ok(probe) => probe,
             Err(_) => BrowserProbeResult {
@@ -527,6 +494,7 @@ pub async fn execute(
     .map_err(|error| anyhow!("Browser bridge blocking task failed: {}", error))??;
 
     let (inference_cfg, readiness_failure, completed, uploaded_files) = blocking_result;
+    ctx.ensure_active()?;
     let theoretical_input_components = super::prompting::estimate_input_components(
         input,
         accounting_pasted_context.as_deref(),

@@ -396,6 +396,7 @@ pub async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
             archived_reason TEXT,
             priority INTEGER NOT NULL DEFAULT 0,
             queue_position INTEGER,
+            integration_position INTEGER,
             blocked_reason TEXT,
             waiting_user_input_json TEXT NOT NULL DEFAULT '{}',
             context_json TEXT NOT NULL DEFAULT '{}',
@@ -446,6 +447,48 @@ pub async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(db)
     .await?;
+
+    sqlx::query(r#"
+        CREATE TABLE IF NOT EXISTS workflow_git_archives (
+            run_id TEXT PRIMARY KEY,
+            supervisor_run_id TEXT NOT NULL,
+            work_unit_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            root_repo_path TEXT NOT NULL,
+            baseline_json TEXT NOT NULL,
+            final_json TEXT,
+            archived_at TEXT,
+            archived_reason TEXT
+        )
+    "#).execute(db).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_workflow_git_archives_supervisor ON workflow_git_archives(supervisor_run_id, archived_at)")
+        .execute(db).await?;
+
+    sqlx::query(r#"
+        CREATE TABLE IF NOT EXISTS workflow_replay_deltas (
+            run_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL CHECK (sequence > 0),
+            attempt_id TEXT NOT NULL UNIQUE REFERENCES changeset_attempts(id) ON DELETE CASCADE,
+            from_tree TEXT NOT NULL,
+            before_tree TEXT NOT NULL,
+            after_tree TEXT NOT NULL,
+            gap_patch BLOB NOT NULL,
+            effective_patch BLOB NOT NULL,
+            PRIMARY KEY (run_id, sequence)
+        )
+    "#).execute(db).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_changeset_attempts_run ON changeset_attempts(run_id)").execute(db).await?;
+
+    sqlx::query(r#"
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_supervisor_active_reconstruction
+        ON supervisor_work_units (
+            supervisor_run_id,
+            json_extract(context_json, '$.reconstructed_from_run_id')
+        )
+        WHERE archived_at IS NULL
+          AND kind = 'manual'
+          AND json_extract(context_json, '$.reconstructed_from_run_id') IS NOT NULL
+    "#).execute(db).await?;
 
     sqlx::query("DROP TABLE IF EXISTS supervisor_integration_patches")
         .execute(db)
@@ -507,6 +550,30 @@ pub async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
     ensure_column(db, "supervisor_work_units", "workspace_path", "TEXT").await?;
     ensure_column(db, "supervisor_work_units", "shard_id", "TEXT").await?;
     ensure_column(db, "supervisor_work_units", "integration_state", "TEXT").await?;
+    ensure_column(db, "supervisor_work_units", "integration_position", "INTEGER").await?;
+    sqlx::query(
+        r#"
+        WITH ranked AS (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY supervisor_run_id
+                ORDER BY COALESCE(queue_position, 9223372036854775807), updated_at, id
+            ) - 1 AS position
+            FROM supervisor_work_units
+            WHERE integration_state IN ('included', 'skipped')
+              AND archived_at IS NULL
+              AND kind IN ('feature', 'manual')
+        )
+        UPDATE supervisor_work_units
+        SET integration_position = (
+            SELECT position FROM ranked WHERE ranked.id = supervisor_work_units.id
+        )
+        WHERE integration_position IS NULL
+          AND id IN (SELECT id FROM ranked)
+        "#,
+    )
+    .execute(db)
+    .await?;
+
     ensure_column(db, "supervisor_work_units", "archived_at", "TEXT").await?;
     ensure_column(db, "supervisor_work_units", "archived_reason", "TEXT").await?;
 

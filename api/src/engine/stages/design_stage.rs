@@ -65,6 +65,18 @@ impl Stage for DesignStage {
         )
     }
 
+    fn resolve_transition(
+        &self,
+        automatic_execution: bool,
+        transition: super::StageTransition,
+    ) -> super::StageTransition {
+        if automatic_execution {
+            transition
+        } else {
+            super::StageTransition::Stay
+        }
+    }
+
     fn build_execution_plan(
         &self,
         context: StagePlanContext<'_>,
@@ -132,6 +144,7 @@ fn prepare_design_state(
         },
         InferenceStageHooks {
             empty_user_input_default,
+            ..Default::default()
         },
     )?;
 

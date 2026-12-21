@@ -348,8 +348,9 @@ pub async fn insert_changeset_attempt_from_result(
     db: &SqlitePool,
     ctx: ChangesetAttemptContext<'_>,
     result: &Value,
+    replay_delta: Option<crate::supervisor::archive::ReplayDelta>,
 ) -> Result<String> {
-    insert_changeset_log_from_result(db, ctx, result, Vec::new()).await
+    insert_changeset_log_from_result(db, ctx, result, Vec::new(), replay_delta).await
 }
 
 pub async fn insert_changeset_log_from_result(
@@ -357,11 +358,18 @@ pub async fn insert_changeset_log_from_result(
     ctx: ChangesetAttemptContext<'_>,
     result: &Value,
     file_effects: Vec<ChangesetFileEffectLog>,
+    replay_delta: Option<crate::supervisor::archive::ReplayDelta>,
 ) -> Result<String> {
     let attempt = build_changeset_attempt_from_result(db, ctx, result).await?;
     let id = attempt.id.clone();
-    insert_changeset_attempt(db, &attempt).await?;
-    insert_changeset_file_effects(db, id.as_str(), &file_effects).await?;
+    let mut tx = db.begin().await?;
+    insert_changeset_attempt(&mut *tx, &attempt).await?;
+    insert_changeset_file_effects(&mut *tx, id.as_str(), &file_effects).await?;
+    if let Some(delta) = replay_delta {
+        let run_id = attempt.run_id.as_deref().context("replay delta requires a workflow run")?;
+        crate::supervisor::archive::persist_delta(&mut tx, run_id, &id, delta).await?;
+    }
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -451,7 +459,7 @@ pub async fn build_changeset_attempt_from_result(
     })
 }
 
-pub async fn insert_changeset_attempt(db: &SqlitePool, attempt: &ChangesetAttemptInsert) -> Result<()> {
+async fn insert_changeset_attempt(db: &mut sqlx::SqliteConnection, attempt: &ChangesetAttemptInsert) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO changeset_attempts (
@@ -499,8 +507,8 @@ pub async fn insert_changeset_attempt(db: &SqlitePool, attempt: &ChangesetAttemp
     Ok(())
 }
 
-pub async fn insert_changeset_file_effects(
-    db: &SqlitePool,
+async fn insert_changeset_file_effects(
+    db: &mut sqlx::SqliteConnection,
     attempt_id: &str,
     effects: &[ChangesetFileEffectLog],
 ) -> Result<()> {
@@ -524,7 +532,7 @@ pub async fn insert_changeset_file_effects(
         .bind(effect.status.as_str())
         .bind(effect.forward_op_json.as_str())
         .bind(effect.error.as_deref())
-        .execute(db)
+        .execute(&mut *db)
         .await?;
     }
 

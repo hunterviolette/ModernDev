@@ -7,6 +7,7 @@ use crate::engine::runtime_tools::{
     TerminalCommandMode,
     TerminalCommandSpec,
     TerminalSequenceSpec,
+    TerminalSequenceStrategy,
     TerminalShell,
 };
 
@@ -50,7 +51,17 @@ pub async fn execute(
     }
 
     let mut sequence = resolve_compile_sequence(ctx, config)?;
-    let shared_environment = shared_dependency_environment(prior_results);
+    let repo_ref = ctx.local_state
+        .get("resources")
+        .and_then(|value| value.get("repo"))
+        .and_then(|value| value.get("repo_ref"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(ctx.repo_ref);
+    let mut shared_environment = shared_dependency_environment(prior_results);
+    if PathBuf::from(repo_ref).components().any(|component| component.as_os_str() == ".mdev") {
+        shared_environment.extend(super::shared_dependencies::build_cache_environment(&PathBuf::from(repo_ref))?);
+    }
 
     for command in &mut sequence.commands {
         for (key, value) in &shared_environment {
@@ -76,7 +87,7 @@ pub async fn execute(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(ctx.repo_ref);
 
-    let result = execute_compile_commands(
+    let mut result = execute_compile_commands(
         &ctx.state.process_registry,
         PathBuf::from(repo_ref),
         sequence,
@@ -89,6 +100,26 @@ pub async fn execute(
         },
     )
     .await?;
+
+    let validation = crate::development::hooks::validate(ctx).await;
+    if !validation.is_empty() {
+        let no_commands = result.get("no_commands_configured").and_then(Value::as_bool).unwrap_or(false);
+        let local_ok = no_commands || result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let integrations_ok = validation.iter().all(|(_, result)| result.ok);
+        let mut rows = result.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut provider_results = Vec::new();
+        for (provider, outcome) in validation {
+            let summary = outcome.payload.get("summary").and_then(Value::as_str).unwrap_or("Development validation completed");
+            rows.push(json!({"command": format!("{} development validation", provider), "label": format!("{} validation", provider), "status": if outcome.ok { 0 } else { 1 }, "execution_status": if outcome.ok { "completed" } else { "failed" }, "stdout": if outcome.ok { summary.to_owned() } else { String::new() }, "stderr": if outcome.ok { String::new() } else { crate::development::hooks::validation_errors(&outcome.payload) }}));
+            provider_results.push(json!({"integration": provider, "ok": outcome.ok, "result": outcome.payload}));
+        }
+        result["ok"] = json!(local_ok && integrations_ok);
+        result["results"] = json!(rows);
+        result["development_validation"] = json!(provider_results);
+        result["no_commands_configured"] = json!(false);
+        result["skipped"] = json!(false);
+        result["message"] = json!(if local_ok && integrations_ok { "Compilation and development validation completed" } else { "Compilation or development validation failed" });
+    }
 
     let ok = result
         .get("ok")
@@ -204,6 +235,15 @@ fn resolve_compile_sequence(
         }
     }
 
+    let strategy = config
+        .get("strategy")
+        .or_else(|| ctx.local_state.get("execution").and_then(|value| value.get("compile_checks")).and_then(|value| value.get("strategy")))
+        .or_else(|| ctx.step.execution.compile_checks.get("strategy"))
+        .or_else(|| ctx.local_state.get("capabilities").and_then(|value| value.get("compile_commands")).and_then(|value| value.get("strategy")))
+        .cloned()
+        .unwrap_or_else(|| json!("series"));
+    let strategy: TerminalSequenceStrategy = serde_json::from_value(strategy)
+        .context("invalid compile command execution strategy")?;
     let commands = resolve_legacy_compile_commands(
         config,
         ctx.local_state,
@@ -211,7 +251,9 @@ fn resolve_compile_sequence(
         ctx.step.execution_logic.clone(),
     );
 
-    terminal_sequence_from_value(commands)
+    let mut sequence = terminal_sequence_from_value(commands)?;
+    sequence.strategy = strategy;
+    Ok(sequence)
 }
 
 fn resolve_legacy_compile_commands(
@@ -310,6 +352,7 @@ fn terminal_sequence_from_value(commands: Value) -> Result<TerminalSequenceSpec>
         .collect::<Result<Vec<_>>>()?;
 
     Ok(TerminalSequenceSpec {
+        strategy: TerminalSequenceStrategy::Series,
         commands,
         stop_on_failure: true,
     })

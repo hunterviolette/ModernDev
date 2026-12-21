@@ -4,7 +4,8 @@ use serde_json::{json, Value};
 use crate::{
     engine::capabilities::inference::stage_support::{
         build_inference_execution_plan,
-        prepare_inference_stage_state,
+        prepare_inference_stage_state_with_hooks,
+        InferenceStageHooks,
         InferenceStageSettings,
     },
     models::{StageExecutionNode, StageExecutionNodeKind, WorkflowStepDefinition},
@@ -77,37 +78,32 @@ fn prepare_review_state(
     step: &WorkflowStepDefinition,
     local_state: Value,
 ) -> Result<Value> {
-    let mut seed_state = ensure_object(local_state);
+    let seed_state = ensure_object(local_state);
     let should_run_ai_review = stage_utility::review_should_run_supervisor_feature_validation(
         global_state,
         step,
         &seed_state,
     );
 
-    if should_run_ai_review {
-        let seed_obj = seed_state.as_object_mut().expect("stage state must be object");
-        let prompt = seed_obj.entry("prompt".to_string()).or_insert_with(|| json!({}));
-        if !prompt.is_object() {
-            *prompt = json!({});
-        }
-        prompt
-            .as_object_mut()
-            .expect("prompt must be object")
-            .insert("user_input".to_string(), Value::String(stage_utility::supervisor_review_prompt(global_state)));
-    }
+    let required_instruction = should_run_ai_review
+        .then(|| stage_utility::supervisor_review_prompt(global_state));
 
     let mut inference_global_state = global_state.clone();
     if should_run_ai_review {
         stage_utility::force_review_repo_context_for_inference(&mut inference_global_state, repo_ref);
     }
 
-    let mut state = prepare_inference_stage_state(
+    let mut state = prepare_inference_stage_state_with_hooks(
         repo_ref,
         &inference_global_state,
         step,
         seed_state,
         InferenceStageSettings {
             include_changeset_schema: false,
+        },
+        InferenceStageHooks {
+            required_instruction,
+            ..Default::default()
         },
     )?;
 

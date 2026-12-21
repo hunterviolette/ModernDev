@@ -82,11 +82,11 @@ pub async fn spawn_feature_plan_item_workflow_with_definition(
         }
     }
 
-    insert_and_start_run(state, &item.title, shard_path, template_id, definition, context).await
+    insert_and_start_run(state, Uuid::new_v4(), &item.title, shard_path, template_id, definition, context).await
 }
 
 
-async fn load_template_definition(state: &AppState, template_id: Uuid) -> Result<WorkflowTemplateDefinition> {
+pub(super) async fn load_template_definition(state: &AppState, template_id: Uuid) -> Result<WorkflowTemplateDefinition> {
     let row = sqlx::query("SELECT definition_json FROM workflow_templates WHERE id = ?")
         .bind(template_id.to_string())
         .fetch_optional(&state.db)
@@ -126,8 +126,9 @@ fn seed_template_globals_into_context(context: &mut Value, definition: &Workflow
     Ok(())
 }
 
-async fn insert_and_start_run(
+pub(super) async fn insert_and_start_run(
     state: &AppState,
+    id: Uuid,
     title: &str,
     repo_path: &str,
     template_id: Option<Uuid>,
@@ -138,7 +139,6 @@ async fn insert_and_start_run(
     if repo_path.is_empty() {
         return Err(anyhow!("repo path is required"));
     }
-    let id = Uuid::new_v4();
     let key = new_workflow_key(&repo_path);
     let now = Utc::now();
     crate::routes::normalize_shared_dependencies(&mut definition.globals);

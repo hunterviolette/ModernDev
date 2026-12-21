@@ -1,15 +1,17 @@
 mod app_state;
 mod browser_registry;
+pub(crate) mod browser_runtime;
 mod auth;
 mod db;
 mod environment_file;
 mod engine;
+mod development;
 mod models;
 mod supervisor;
 
 mod routes;
 
-use std::{env, fs, io::ErrorKind, path::{Path, PathBuf}, process::Command};
+use std::{env, fs, io::ErrorKind, path::{Path, PathBuf}};
 
 use anyhow::Context;
 use sha2::{Digest, Sha256};
@@ -51,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            "workflow_api=info,workflow_api::engine::capabilities::inference::api::oai=info,workflow_api::engine::capabilities::inference::browser::adapter=info,workflow_api::routes::runs=info,tower_http=info".into()
+            "workflow_api=info,workflow_api::engine::capabilities::inference::api::oai=info,workflow_api::browser_runtime=info,workflow_api::routes::runs=info,tower_http=info".into()
         }))
         .with(tracing_subscriber::fmt::layer())
         .init();
@@ -68,7 +70,10 @@ async fn main() -> anyhow::Result<()> {
     db::migrate(&db).await?;
 
     let auth = auth::initialize(&db).await?;
-    let state = AppState::new(db);
+    let mut state = AppState::new(db);
+    let local_deployment = !auth.enabled() && crate::environment_file::workflow_api_bind_addr()?.ip().is_loopback();
+    state.local_execution_principal = local_deployment.then(|| crate::auth::LOCAL_PRINCIPAL.to_owned());
+    state.sap_connections = crate::development::sap::connections::SapConnectionManager::new(local_deployment);
     state
         .runtime_endpoints
         .refresh_local_lan_ipv4_in_background();
@@ -110,18 +115,17 @@ async fn main() -> anyhow::Result<()> {
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) if err.kind() == ErrorKind::AddrInUse => {
-            tracing::info!(%addr, "mdev api already running; opening existing web ui");
-            open_mdev_web_ui(addr);
+            tracing::info!(%addr, "mdev api already running");
             return Ok(());
         }
         Err(err) => return Err(err).with_context(|| format!("failed to bind workflow api to {addr}")),
     };
 
     tracing::info!(%addr, web_dist = %layout.web_dist.display(), data_dir = %layout.data_dir.display(), "workflow api listening");
-    open_mdev_web_ui(addr);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             await_shutdown_signal().await;
+            crate::browser_runtime::begin_browser_runtime_shutdown();
 
             match shutdown_state
                 .workflow_coordinator
@@ -157,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
 
-            crate::engine::capabilities::inference::browser::adapter::shutdown_browser_bridge();
+            crate::browser_runtime::shutdown_browser_bridge();
         })
         .await?;
     Ok(())
@@ -180,14 +184,27 @@ async fn await_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn api_not_found(uri: axum::http::Uri) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({
+            "error": "API endpoint not found",
+            "path": uri.path()
+        })),
+    )
+}
+
 fn build_router(state: AppState, auth_state: auth::AuthState, web_dist: &Path) -> Router {
     let auth_enabled = auth_state.enabled();
     let auth_middleware_state = auth_state.clone();
     let mut api = Router::new()
         .merge(routes::router())
         .merge(auth::router())
+        .route("/api", axum::routing::any(api_not_found))
+        .route("/api/", axum::routing::any(api_not_found))
+        .route("/api/*unmatched", axum::routing::any(api_not_found))
         .route_layer(axum::middleware::from_fn_with_state(auth_middleware_state, auth::authorize))
-        .with_state(state)
+        .with_state(state.clone())
         .layer(axum::Extension(auth_state))
         .layer(TraceLayer::new_for_http());
 
@@ -195,13 +212,15 @@ fn build_router(state: AppState, auth_state: auth::AuthState, web_dist: &Path) -
         api = api.layer(CorsLayer::permissive());
     }
 
+    let proxy_state = state.clone();
     let index_html = web_dist.join("index.html");
     if index_html.is_file() {
         tracing::info!(path = %web_dist.display(), "serving web frontend");
         api.fallback_service(ServeDir::new(web_dist).fallback(ServeFile::new(index_html)))
+            .layer(axum::middleware::from_fn_with_state(proxy_state, engine::capabilities::qa_environment::proxy_middleware))
     } else {
         tracing::error!(path = %index_html.display(), "web frontend entrypoint not found; serving backend routes only");
-        api
+        api.layer(axum::middleware::from_fn_with_state(proxy_state, engine::capabilities::qa_environment::proxy_middleware))
     }
 }
 
@@ -332,38 +351,6 @@ pub(crate) fn mdev_data_dir(app_root: &Path) -> PathBuf {
     }
 
     app_root.join(".data")
-}
-
-fn open_mdev_web_ui(addr: std::net::SocketAddr) {
-    if env::var("MDEV_NO_BROWSER_OPEN").ok().as_deref() == Some("1") {
-        return;
-    }
-
-    let url = format!("http://{}", addr);
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", &url]);
-        command
-    };
-
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut command = Command::new("open");
-        command.arg(&url);
-        command
-    };
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let mut cmd = {
-        let mut command = Command::new("xdg-open");
-        command.arg(&url);
-        command
-    };
-
-    if let Err(err) = cmd.spawn() {
-        tracing::warn!(url = %url, error = %format!("{:#}", err), "failed to open mdev web ui");
-    }
 }
 
 fn detect_repo_root(start: &Path) -> Option<PathBuf> {

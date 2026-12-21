@@ -27,7 +27,7 @@ use crate::{
     models::{RunStatus, StageExecutionNodeKind, WorkflowStepDefinition},
 };
 
-use super::{capability_enabled, changeset, compile_commands, context_export, git_patch_payload, inference, operator_checkpoint::{self, OperatorInputResponse}, planner, qa_environment, repo_sync, review_validation, sap, shared_dependencies};
+use super::{capability_enabled, changeset, compile_commands, context_export, git_patch_payload, inference, operator_checkpoint::{self, OperatorInputResponse}, planner, qa_environment, repo_sync, review_validation, shared_dependencies};
 
 #[derive(Debug, Clone)]
 pub struct StageCapabilityPolicy {
@@ -619,11 +619,17 @@ pub(crate) async fn execute_capability_chain(
                 Some("pause_error" | "select_stage")
             );
 
-        queue.extend(follow_ups);
+        let stage_pause_requested = crate::engine::stages::stage_requires_pause_after_capability(
+            ctx.step,
+            result.capability.as_str(),
+            result.ok,
+        );
+
         results.push(result);
-        if automation_pause_requested || checkpoint_stops_chain {
+        if stage_pause_requested || automation_pause_requested || checkpoint_stops_chain {
             break;
         }
+        queue.extend(follow_ups);
     }
 
     Ok(results)
@@ -672,9 +678,7 @@ async fn dispatch(
         "git_patch_payload" => git_patch_payload::execute(ctx, prior_results, invocation.config).await,
         "review_validation" => review_validation::execute(ctx, prior_results, invocation.config).await,
         "operator_checkpoint" => operator_checkpoint::execute(ctx, prior_results, invocation.config).await,
-        "sap/import" => sap::import::execute(ctx, prior_results, invocation.config).await,
-        "sap/export" => sap::export::execute(ctx, prior_results, invocation.config).await,
-        other => Err(anyhow!("unknown capability '{}'", other)),
+        other => crate::development::hooks::invoke(ctx, other, invocation.config).await,
     }
 }
 

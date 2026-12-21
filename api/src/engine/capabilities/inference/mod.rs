@@ -476,7 +476,7 @@ fn default_true() -> bool {
 }
 
 fn default_response_timeout_ms() -> u64 {
-    600_000
+    stage_support::DEFAULT_INFERENCE_TIMEOUT_SECONDS * 1_000
 }
 
 fn default_response_poll_ms() -> u64 {

@@ -23,6 +23,9 @@ pub async fn resolve_workflow_scope(
     run_id: Uuid,
 ) -> Result<WorkflowScope, (StatusCode, String)> {
     let run = engine::load_run(state, run_id).await.map_err(internal)?;
+    if run.status == crate::models::RunStatus::Archived {
+        return Err((StatusCode::CONFLICT, "archived workflow has no live workspace; use its archive".to_string()));
+    }
     let root = run.context.get("workflow_engine").cloned().unwrap_or_else(|| json!({}));
     let global_state = root.get("global_state").cloned().unwrap_or_else(|| json!({}));
     let repo_resource = global_state.get("resources").and_then(|value| value.get("repo"));
@@ -49,7 +52,7 @@ pub async fn resolve_workflow_scope(
         .cloned()
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "workflow has no current step".to_string()))?;
 
-    let local_state = root
+    let mut local_state = root
         .get("stage_overrides")
         .and_then(Value::as_object)
         .and_then(|obj| obj.get(step.id.as_str()))
@@ -61,6 +64,12 @@ pub async fn resolve_workflow_scope(
                 .cloned()
         })
         .unwrap_or_else(|| json!({}));
+
+    engine::capabilities::inference::stage_support::apply_run_inference_settings(
+        &step,
+        &mut local_state,
+        &root,
+    );
 
     Ok(WorkflowScope {
         run_id,

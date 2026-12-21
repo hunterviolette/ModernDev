@@ -36,6 +36,10 @@ pub struct ContextExportPayload {
     pub artifact_kind: String,
     #[serde(default)]
     pub inline_repo_context_in_prompt: bool,
+    #[serde(default)]
+    pub acquired_context_directories: Vec<String>,
+    #[serde(default)]
+    pub excluded_provider_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +73,7 @@ fn default_skip_gitignore() -> bool {
 
 pub async fn execute(
     ctx: &CapabilityContext<'_>,
-    _prior_results: &[CapabilityResult],
+    prior_results: &[CapabilityResult],
     config: Value,
 ) -> Result<CapabilityResult> {
     let workflow_key = sqlx::query_scalar::<_, String>(
@@ -81,11 +85,12 @@ pub async fn execute(
     .filter(|value| !value.trim().is_empty())
     .unwrap_or_else(|| ctx.run_id.to_string());
 
-    let result = execute_context_export(
-        ctx.run_id,
-        workflow_key.as_str(),
-        resolve_context_export_payload(ctx, config)?,
-    )?;
+    let mut payload = resolve_context_export_payload(ctx, config)?;
+    let acquisition = crate::development::hooks::before_context_export(ctx, prior_results, &mut payload).await?;
+    ctx.ensure_active()?;
+    let run_id = ctx.run_id;
+    let mut result = tokio::task::spawn_blocking(move || execute_context_export(run_id, &workflow_key, payload)).await??;
+    result["development_context"] = acquisition;
 
     Ok(CapabilityResult {
         ok: result.get("ok").and_then(Value::as_bool).unwrap_or(true),
@@ -130,6 +135,8 @@ pub fn normalize_context_export_payload(payload: Value, repo_resource: Option<Va
     };
 
     let obj = normalized.as_object_mut().expect("context export payload must be object");
+    obj.remove("acquired_context_directories");
+    obj.remove("excluded_provider_roots");
     obj.insert(
         "repo_ref".to_string(),
         repo_resource
@@ -181,88 +188,10 @@ fn build_context_sync_snapshot_inner(
 ) -> Result<ContextSyncSnapshot> {
     let req = parse_context_export_payload(payload)?;
     let repo = PathBuf::from(&req.repo_ref);
-    let compiled_excludes = compile_regex_patterns(&req.exclude_regex, "exclude")?;
-    let compiled_overrides = compile_regex_patterns(
-        &req.include_override_regex,
-        "include override",
-    )?;
-    let excluded_files = req
-        .exclude_files
-        .iter()
-        .map(|path| normalize_rel_path(path))
-        .collect::<Vec<_>>();
-    let excluded_directories = req
-        .exclude_directories
-        .iter()
-        .map(|path| normalize_rel_path(path))
-        .collect::<Vec<_>>();
-
-    let mut candidates = collect_candidate_files(
-        &repo,
-        &req.git_ref,
-        req.include_files.as_deref(),
-        req.include_directories.as_deref(),
-        req.skip_gitignore,
-    )?;
-    candidates.sort();
-    candidates.dedup();
-
-    let mut files = Vec::new();
-    for rel in candidates {
-        let rel = crate::engine::capabilities::filesystem::normalize_rel_path(&rel)?;
-        if rel.is_empty()
-            || rel == ".git"
-            || rel.starts_with(".git/")
-            || rel == ".mdev"
-            || rel.starts_with(".mdev/")
-        {
-            continue;
-        }
-
-        let overridden = path_matches(&rel, &compiled_overrides);
-        let normalized_rel = normalize_rel_path(&rel);
-        let explicitly_excluded = excluded_files
-            .iter()
-            .any(|path| path == &normalized_rel);
-        let excluded_by_directory = excluded_directories.iter().any(|directory| {
-            normalized_rel == *directory
-                || normalized_rel.starts_with(&format!("{directory}/"))
-        });
-
-        if (explicitly_excluded
-            || excluded_by_directory
-            || path_matches(&rel, &compiled_excludes))
-            && !overridden
-        {
-            continue;
-        }
-
-        let full = repo.join(&rel);
-        if effective_ref(&req.git_ref) == "WORKTREE" && !full.is_file() {
-            continue;
-        }
-
-
-        let bytes = match read_file_bytes(&repo, effective_ref(&req.git_ref), &rel) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if effective_ref(&req.git_ref) == "WORKTREE"
-                    && !full.exists() =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-
-        if req.skip_binary && !overridden && is_probably_binary(&bytes) {
-            continue;
-        }
-
-        files.push(ContextSyncFile {
-            path: rel,
-            contents: String::from_utf8_lossy(&bytes).into_owned(),
-        });
-    }
+    let files = collect_export_files(&repo, &req)?.into_iter().map(|(path, bytes)| ContextSyncFile {
+        path,
+        contents: String::from_utf8_lossy(&bytes).into_owned(),
+    }).collect();
 
     Ok(ContextSyncSnapshot {
         files,
@@ -350,33 +279,35 @@ fn resolve_context_export_save_path(
         .join(filename)
 }
 
-fn build_context_export_text(repo: &Path, req: &ContextExportPayload) -> Result<String> {
+fn collect_export_files(repo: &Path, req: &ContextExportPayload) -> Result<Vec<(String, Vec<u8>)>> {
     let compiled_excludes = compile_regex_patterns(&req.exclude_regex, "exclude")?;
     let compiled_overrides = compile_regex_patterns(&req.include_override_regex, "include override")?;
-    let excluded_files = req.exclude_files.iter().map(|path| normalize_rel_path(path)).collect::<Vec<_>>();
+    let excluded_files = req.exclude_files.iter().map(|path| normalize_rel_path(path)).collect::<std::collections::HashSet<_>>();
     let excluded_directories = req.exclude_directories.iter().map(|path| normalize_rel_path(path)).collect::<Vec<_>>();
-    let mut candidates = collect_candidate_files(
-        repo,
-        &req.git_ref,
-        req.include_files.as_deref(),
-        req.include_directories.as_deref(),
-        req.skip_gitignore,
-    )?;
-    candidates.sort();
-    candidates.dedup();
-
+    let provider_directories = normalize_selected_paths(&req.acquired_context_directories)?;
+    let git_ref = effective_ref(&req.git_ref);
+    let worktree = git_ref == "WORKTREE";
+    let candidates = collect_export_candidates(repo, req)?.into_iter().map(|path| crate::engine::capabilities::filesystem::normalize_rel_path(&path)).collect::<Result<std::collections::BTreeSet<_>>>()?;
     let mut rendered = Vec::new();
     for rel in candidates {
-        let overridden = path_matches(&rel, &compiled_overrides);
-        let normalized_rel = normalize_rel_path(&rel);
-        let explicitly_excluded = excluded_files.iter().any(|path| path == &normalized_rel);
-        let excluded_by_directory = excluded_directories.iter().any(|directory| normalized_rel == *directory || normalized_rel.starts_with(&format!("{directory}/")));
-        if (explicitly_excluded || excluded_by_directory || path_matches(&rel, &compiled_excludes)) && !overridden {
+        if rel.is_empty() || path_is_within_directory(&rel, ".git") || path_is_within_directory(&rel, ".mdev") {
             continue;
         }
-        let bytes = match read_file_bytes(repo, effective_ref(&req.git_ref), &rel) {
+        let overridden = path_matches(&rel, &compiled_overrides);
+        let provider_selected = provider_directories.iter().any(|directory| path_is_within_directory(&rel, directory));
+        let excluded = excluded_files.contains(&rel)
+            || excluded_directories.iter().any(|directory| path_is_within_directory(&rel, directory))
+            || path_matches(&rel, &compiled_excludes);
+        if excluded && !overridden && !provider_selected {
+            continue;
+        }
+        let full = repo.join(&rel);
+        if worktree && !full.is_file() {
+            continue;
+        }
+        let bytes = match read_file_bytes(repo, git_ref, &rel) {
             Ok(bytes) => bytes,
-            Err(error) if effective_ref(&req.git_ref) == "WORKTREE" && !repo.join(&rel).exists() => continue,
+            Err(_) if worktree && !full.exists() => continue,
             Err(error) => return Err(error),
         };
         if req.skip_binary && !overridden && is_probably_binary(&bytes) {
@@ -384,6 +315,11 @@ fn build_context_export_text(repo: &Path, req: &ContextExportPayload) -> Result<
         }
         rendered.push((rel, bytes));
     }
+    Ok(rendered)
+}
+
+fn build_context_export_text(repo: &Path, req: &ContextExportPayload) -> Result<String> {
+    let rendered = collect_export_files(repo, req)?;
 
     let mut out = String::new();
     out.push_str(&format!("## Repo Context Export\nrepo: {}\nref: {}\ninclude_staged_diff: {}\ninclude_unstaged_diff: {}\nfiles: {}\n\n", repo.display(), if req.git_ref.is_empty() { "WORKTREE" } else { &req.git_ref }, req.include_staged_diff, req.include_unstaged_diff, rendered.len()));
@@ -395,7 +331,7 @@ fn build_context_export_text(repo: &Path, req: &ContextExportPayload) -> Result<
 
     if effective_ref(&req.git_ref) == "WORKTREE" {
         if req.include_staged_diff {
-            let diff = run_git_capture_string(repo, &["diff", "--cached"])?;
+            let diff = export_diff(repo, true, &req.excluded_provider_roots, &req.acquired_context_directories)?;
             if !diff.trim().is_empty() {
                 out.push_str("==== STAGED DIFF ====\n");
                 out.push_str(&diff);
@@ -403,7 +339,7 @@ fn build_context_export_text(repo: &Path, req: &ContextExportPayload) -> Result<
             }
         }
         if req.include_unstaged_diff {
-            let diff = run_git_capture_string(repo, &["diff"])?;
+            let diff = export_diff(repo, false, &req.excluded_provider_roots, &req.acquired_context_directories)?;
             if !diff.trim().is_empty() {
                 out.push_str("==== UNSTAGED DIFF ====\n");
                 out.push_str(&diff);
@@ -413,6 +349,59 @@ fn build_context_export_text(repo: &Path, req: &ContextExportPayload) -> Result<
     }
 
     Ok(out)
+}
+
+fn collect_export_candidates(repo: &Path, req: &ContextExportPayload) -> Result<Vec<String>> {
+    let registered = crate::development::hooks::managed_context_roots();
+    let managed = normalize_selected_paths(&req.excluded_provider_roots)?;
+    if managed.iter().any(|root| !registered.contains(root)) {
+        bail!("Invalid managed development context root");
+    }
+    let mut files = collect_candidate_files(repo, &req.git_ref, req.include_files.as_deref(), req.include_directories.as_deref(), req.skip_gitignore)?;
+    files.retain(|path| !managed.iter().any(|root| path_is_within_directory(&normalize_rel_path(path), root)));
+    if !req.acquired_context_directories.is_empty() {
+        if effective_ref(&req.git_ref) != "WORKTREE" { bail!("Acquired development context requires WORKTREE"); }
+        let directories = normalize_selected_paths(&req.acquired_context_directories)?;
+        if directories.iter().any(|directory| !managed.iter().any(|root| directory.starts_with(&format!("{}/", root)))) {
+            bail!("Invalid acquired development context directory");
+        }
+        if !directories.is_empty() {
+            files.extend(collect_candidate_files(repo, "WORKTREE", None, Some(&directories), false)?);
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn export_diff(repo: &Path, staged: bool, provider_roots: &[String], acquired_directories: &[String]) -> Result<String> {
+    let mut arguments = vec!["diff".to_owned()];
+    if staged { arguments.push("--cached".into()); }
+    arguments.push("--".into());
+    arguments.push(".".into());
+    let roots = normalize_selected_paths(provider_roots)?;
+    let acquired = normalize_selected_paths(acquired_directories)?;
+    for root in &roots {
+        arguments.push(format!(":(exclude,literal){}", root));
+    }
+    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut output = run_git_capture_string(repo, &arguments)?;
+    if !acquired.is_empty() {
+        if acquired.iter().any(|directory| !roots.iter().any(|root| directory.starts_with(&format!("{}/", root)))) {
+            bail!("Invalid acquired development context directory");
+        }
+        let mut selected = vec!["diff".to_owned()];
+        if staged { selected.push("--cached".into()); }
+        selected.push("--".into());
+        selected.extend(acquired.into_iter().map(|directory| format!(":(literal){}", directory)));
+        let selected = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        let provider_diff = run_git_capture_string(repo, &selected)?;
+        if !provider_diff.trim().is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+            output.push_str(&provider_diff);
+        }
+    }
+    Ok(output)
 }
 
 fn collect_candidate_files(
@@ -641,3 +630,109 @@ fn run_git_capture(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 fn run_git_capture_string(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(run_git_capture(repo, args)?)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestWorkspace(PathBuf);
+
+    impl TestWorkspace {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("mdev-context-export-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, path: &str, contents: &[u8]) {
+            let target = self.0.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, contents).unwrap();
+        }
+
+        fn payload(&self) -> Value {
+            json!({
+                "repo_ref": self.0.to_string_lossy(),
+                "git_ref": "WORKTREE",
+                "skip_gitignore": false,
+                "skip_binary": true
+            })
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_export_paths(payload: Value, expected: &[&str]) {
+        let snapshot = build_context_sync_snapshot(payload.clone()).unwrap();
+        let rendered = render_context_export_text(payload.clone()).unwrap();
+        let snapshot_paths = snapshot.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        let rendered_paths = rendered.lines().filter_map(|line| line.strip_prefix("==== ").and_then(|value| value.strip_suffix(" ===="))).collect::<Vec<_>>();
+        assert_eq!(snapshot_paths.as_slice(), expected);
+        assert_eq!(rendered_paths.as_slice(), expected);
+        assert_eq!(resolve_context_export_file_count(payload).unwrap(), expected.len());
+    }
+
+    #[test]
+    fn disabled_provider_preserves_normal_filesystem_export() {
+        let workspace = TestWorkspace::new();
+        workspace.write("main.rs", b"fn main() {}");
+        workspace.write("sap_adt/dev/ZCL_TEST/source.abap", b"SAP source");
+        assert_export_paths(workspace.payload(), &["main.rs", "sap_adt/dev/ZCL_TEST/source.abap"]);
+    }
+
+    #[test]
+    fn enabled_provider_excludes_unselected_objects() {
+        let workspace = TestWorkspace::new();
+        workspace.write("main.rs", b"fn main() {}");
+        workspace.write("sap_adt/dev/ZCL_TEST/source.abap", b"SAP source");
+        workspace.write("sap_adt/qa/ZCL_OTHER/source.abap", b"Other source");
+        let mut payload = workspace.payload();
+        payload["excluded_provider_roots"] = json!(["sap_adt"]);
+        assert_export_paths(payload, &["main.rs"]);
+    }
+
+    #[test]
+    fn acquired_provider_context_ignores_filesystem_exclusions_consistently() {
+        let workspace = TestWorkspace::new();
+        workspace.write("main.rs", b"fn main() {}");
+        workspace.write("sap_adt/dev/ZCL_TEST/source.abap", b"SAP source");
+        workspace.write("sap_adt/dev/ZCL_TEST/manifest.adt.json", b"{}");
+        workspace.write("sap_adt/dev/ZCL_TEST/binary.dat", b"\0binary");
+        workspace.write("sap_adt/qa/ZCL_OTHER/source.abap", b"Other source");
+        workspace.write(".mdev/private.txt", b"Private workspace data");
+        let mut payload = workspace.payload();
+        payload["excluded_provider_roots"] = json!(["sap_adt"]);
+        payload["acquired_context_directories"] = json!(["sap_adt/dev/ZCL_TEST"]);
+        payload["exclude_directories"] = json!(["sap_adt"]);
+        payload["exclude_regex"] = json!(["\\.abap$"]);
+        assert_export_paths(payload, &["main.rs", "sap_adt/dev/ZCL_TEST/manifest.adt.json", "sap_adt/dev/ZCL_TEST/source.abap"]);
+    }
+
+    #[test]
+    fn filesystem_exclusions_and_overrides_remain_effective() {
+        let workspace = TestWorkspace::new();
+        workspace.write("main.rs", b"fn main() {}");
+        workspace.write("generated/excluded.rs", b"Excluded source");
+        workspace.write("generated/required.rs", b"Required source");
+        let mut payload = workspace.payload();
+        payload["exclude_directories"] = json!(["generated"]);
+        payload["include_override_regex"] = json!(["required\\.rs$"]);
+        assert_export_paths(payload, &["generated/required.rs", "main.rs"]);
+    }
+
+    #[test]
+    fn acquired_context_cannot_reference_an_unmanaged_directory() {
+        let workspace = TestWorkspace::new();
+        workspace.write("ordinary/source.rs", b"Source");
+        let mut payload = workspace.payload();
+        payload["excluded_provider_roots"] = json!(["sap_adt"]);
+        payload["acquired_context_directories"] = json!(["ordinary"]);
+        assert!(build_context_sync_snapshot(payload.clone()).is_err());
+        assert!(render_context_export_text(payload).is_err());
+    }
+}
+

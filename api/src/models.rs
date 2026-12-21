@@ -16,6 +16,7 @@ pub enum RunStatus {
     Success,
     Error,
     Cancelled,
+    Archived,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,6 +445,8 @@ pub struct AppSettings {
     pub git: Value,
     #[serde(default)]
     pub repo_sync: Value,
+    #[serde(default)]
+    pub sap_systems: Vec<crate::development::sap::connections::SapSystem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

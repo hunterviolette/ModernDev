@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     app_state::AppState,
     engine::capabilities::planner::FeaturePlanItem,
-    supervisor::{patches, repo_snapshot, workflow_spawn},
+    supervisor::{repo_snapshot, workflow_spawn},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +195,11 @@ pub async fn promise_supervisor_work_unit(
             archived_reason = NULL,
             updated_at = excluded.updated_at
         WHERE supervisor_work_units.archived_at IS NOT NULL
-           OR supervisor_work_units.state IN ('deleted', 'archived', 'cancelled', 'failed')
+           OR supervisor_work_units.state IN ('deleted', 'archived')
+           OR (
+               supervisor_work_units.state IN ('cancelled', 'failed')
+               AND supervisor_work_units.kind <> 'integration'
+           )
         "#,
     )
     .bind(&request.work_unit_id)
@@ -238,6 +242,12 @@ pub async fn spawn_supervisor_workflow(
     )
     .await?;
 
+    super::archive::register_baseline(
+        &state.db, workflow_run_id, request.supervisor_run_id,
+        &request.work_unit_id, request.pool_kind.as_str(), &request.root_repo_path,
+        &workspace_path,
+    ).await?;
+
     let mut materialized_context = request.work_unit_context.clone();
     if !materialized_context.is_object() {
         materialized_context = json!({});
@@ -278,6 +288,17 @@ pub async fn archive_supervisor_workflow_by_work_unit(
     work_unit_id: &str,
     reason: &str,
 ) -> Result<SupervisorWorkflowArchiveResult> {
+    retire_supervisor_workflow_by_work_unit(state, supervisor_run_id, root_repo_path, work_unit_id, reason, true).await
+}
+
+pub async fn retire_supervisor_workflow_by_work_unit(
+    state: &AppState,
+    supervisor_run_id: Uuid,
+    root_repo_path: &str,
+    work_unit_id: &str,
+    reason: &str,
+    retain_integration_patch: bool,
+) -> Result<SupervisorWorkflowArchiveResult> {
     let row = sqlx::query(
         "SELECT workflow_run_id, COALESCE(NULLIF(workspace_path, ''), NULLIF(shard_path, ''), NULLIF(integration_path, '')) AS workspace_path FROM supervisor_work_units WHERE id = ? AND supervisor_run_id = ? AND archived_at IS NULL LIMIT 1",
     )
@@ -290,6 +311,24 @@ pub async fn archive_supervisor_workflow_by_work_unit(
     let workflow_run_id: Option<String> = row.get("workflow_run_id");
     let workspace_path: Option<String> = row.get("workspace_path");
     let now = Utc::now().to_rfc3339();
+    let _archive_guard = if let Some(id) = workflow_run_id.as_deref() {
+        Some(state.workflow_coordinator.lock_idle_for_archive(state, Uuid::parse_str(id)?).await?)
+    } else { None };
+    let _replay_guard = if let Some(id) = workflow_run_id.as_deref() {
+        Some(super::archive::lock_run(Uuid::parse_str(id)?).await)
+    } else { None };
+    let capture = if let Some(id) = workflow_run_id.as_deref() {
+        let path = workspace_path.as_deref().filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("workflow workspace missing; cannot create a reconstructible archive"))?;
+        let kind: String = sqlx::query_scalar("SELECT kind FROM supervisor_work_units WHERE id = ? AND supervisor_run_id = ?")
+            .bind(work_unit_id).bind(supervisor_run_id.to_string()).fetch_one(&state.db).await?;
+        Some(super::archive::capture(&state.db, Uuid::parse_str(id)?, supervisor_run_id,
+            work_unit_id, &kind, root_repo_path, path).await?)
+    } else { None };
+    let mut tx = state.db.begin().await?;
+    if let Some(capture) = capture.as_ref() {
+        super::archive::persist(&mut tx, capture, &now, reason).await?;
+    }
 
     if let (Some(workflow_run_id), Some(workspace_path)) = (
         workflow_run_id.as_deref().filter(|value| !value.trim().is_empty()),
@@ -297,60 +336,62 @@ pub async fn archive_supervisor_workflow_by_work_unit(
     ) {
         let workflow_key: String = sqlx::query_scalar("SELECT workflow_key FROM workflow_runs WHERE id = ?")
             .bind(workflow_run_id)
-            .fetch_one(&state.db)
+            .fetch_one(&mut *tx)
             .await?;
         let source = sqlx::query("SELECT kind, feature_id FROM supervisor_work_units WHERE id = ? AND supervisor_run_id = ?")
             .bind(work_unit_id)
             .bind(supervisor_run_id.to_string())
-            .fetch_one(&state.db)
+            .fetch_one(&mut *tx)
             .await?;
-        let patch = git_patch_payload::generate_payload(workspace_path, "both", &[], None)?;
-        if !patch.patch_text.trim().is_empty() {
-            let applied_hash: Option<String> = sqlx::query_scalar("SELECT patch_hash FROM supervisor_workflow_patches WHERE root_repo_path = ? AND workflow_key = ? AND archive_status = 'applied'")
-                .bind(root_repo_path)
-                .bind(&workflow_key)
-                .fetch_optional(&state.db)
-                .await?;
-            if applied_hash.as_deref() != Some(patch.patch_hash.as_str()) {
-                sqlx::query(r#"
-                    INSERT INTO supervisor_workflow_patches (
-                        root_repo_path, workflow_key, source_work_unit_id,
-                        source_workflow_run_id, source_kind, feature_id,
-                        supervisor_run_id, integration_workflow_run_id,
-                        archive_status, base_commit, patch_text, patch_hash,
-                        patch_bytes, applied_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'unapplied', NULL, ?, ?, ?, NULL, ?, ?)
-                    ON CONFLICT(root_repo_path, workflow_key, archive_status) DO UPDATE SET
-                        source_work_unit_id = excluded.source_work_unit_id,
-                        source_workflow_run_id = excluded.source_workflow_run_id,
-                        source_kind = excluded.source_kind,
-                        feature_id = excluded.feature_id,
-                        supervisor_run_id = excluded.supervisor_run_id,
-                        patch_text = excluded.patch_text,
-                        patch_hash = excluded.patch_hash,
-                        patch_bytes = excluded.patch_bytes,
-                        updated_at = excluded.updated_at
-                "#)
-                .bind(root_repo_path)
-                .bind(&workflow_key)
-                .bind(work_unit_id)
-                .bind(workflow_run_id)
-                .bind(source.get::<String, _>("kind"))
-                .bind(source.get::<Option<String>, _>("feature_id"))
-                .bind(supervisor_run_id.to_string())
-                .bind(&patch.patch_text)
-                .bind(&patch.patch_hash)
-                .bind(patch.patch_text.len() as i64)
-                .bind(&now)
-                .bind(&now)
-                .execute(&state.db)
-                .await?;
-            } else {
-                sqlx::query("DELETE FROM supervisor_workflow_patches WHERE root_repo_path = ? AND workflow_key = ? AND archive_status = 'unapplied'")
+        if retain_integration_patch && matches!(source.get::<String, _>("kind").as_str(), "feature" | "manual") {
+            let patch = git_patch_payload::generate_payload(workspace_path, "both", &[], None)?;
+            if !patch.patch_text.trim().is_empty() {
+                let applied_hash: Option<String> = sqlx::query_scalar("SELECT patch_hash FROM supervisor_workflow_patches WHERE root_repo_path = ? AND workflow_key = ? AND archive_status = 'applied'")
                     .bind(root_repo_path)
                     .bind(&workflow_key)
-                    .execute(&state.db)
+                    .fetch_optional(&mut *tx)
                     .await?;
+                if applied_hash.as_deref() != Some(patch.patch_hash.as_str()) {
+                    sqlx::query(r#"
+                        INSERT INTO supervisor_workflow_patches (
+                            root_repo_path, workflow_key, source_work_unit_id,
+                            source_workflow_run_id, source_kind, feature_id,
+                            supervisor_run_id, integration_workflow_run_id,
+                            archive_status, base_commit, patch_text, patch_hash,
+                            patch_bytes, applied_at, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'unapplied', NULL, ?, ?, ?, NULL, ?, ?)
+                        ON CONFLICT(root_repo_path, workflow_key, archive_status) DO UPDATE SET
+                            source_work_unit_id = excluded.source_work_unit_id,
+                            source_workflow_run_id = excluded.source_workflow_run_id,
+                            source_kind = excluded.source_kind,
+                            feature_id = excluded.feature_id,
+                            supervisor_run_id = excluded.supervisor_run_id,
+                            patch_text = excluded.patch_text,
+                            patch_hash = excluded.patch_hash,
+                            patch_bytes = excluded.patch_bytes,
+                            updated_at = excluded.updated_at
+                    "#)
+                    .bind(root_repo_path)
+                    .bind(&workflow_key)
+                    .bind(work_unit_id)
+                    .bind(workflow_run_id)
+                    .bind(source.get::<String, _>("kind"))
+                    .bind(source.get::<Option<String>, _>("feature_id"))
+                    .bind(supervisor_run_id.to_string())
+                    .bind(&patch.patch_text)
+                    .bind(&patch.patch_hash)
+                    .bind(patch.patch_text.len() as i64)
+                    .bind(&now)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query("DELETE FROM supervisor_workflow_patches WHERE root_repo_path = ? AND workflow_key = ? AND archive_status = 'unapplied'")
+                        .bind(root_repo_path)
+                        .bind(&workflow_key)
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
         }
     }
@@ -361,7 +402,7 @@ pub async fn archive_supervisor_workflow_by_work_unit(
             .bind(reason)
             .bind(&now)
             .bind(workflow_run_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
 
@@ -371,11 +412,23 @@ pub async fn archive_supervisor_workflow_by_work_unit(
         .bind(&now)
         .bind(work_unit_id)
         .bind(supervisor_run_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
 
+    if let (Some(capture), Some(path)) = (capture.as_ref(), workspace_path.as_deref()) {
+        capture.verify_workspace(path)?;
+    }
+
+    tx.commit().await?;
+
     let workspace_deleted = if let Some(workspace_path) = workspace_path.as_deref().filter(|value| !value.trim().is_empty()) {
-        repo_snapshot::delete_supervisor_workspace_path(root_repo_path, supervisor_run_id, workspace_path)?
+        match repo_snapshot::delete_supervisor_workspace_path(root_repo_path, supervisor_run_id, workspace_path) {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                tracing::warn!(%error, %work_unit_id, "archive committed; workspace cleanup failed");
+                false
+            }
+        }
     } else {
         false
     };
@@ -397,7 +450,7 @@ fn spawn_workspace(request: &SupervisorWorkflowSpawnRequest, workspace_id: Uuid)
         request.supervisor_run_id,
         workspace_id,
     )?;
-    patches::create_baseline(&workspace_path)?;
+
     Ok(workspace_path.to_string_lossy().to_string())
 }
 

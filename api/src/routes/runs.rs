@@ -143,6 +143,7 @@ async fn get_run(
 
     let mut run = row_to_run_for_open(row)?;
     sanitize_run_for_current_process(&state, &mut run);
+    if run.status == RunStatus::Archived { return Ok(Json(run)); }
     engine::preprocess_run_for_current_stage(&state, &mut run, None)
         .await
         .map_err(internal)?;
@@ -180,6 +181,7 @@ async fn open_run(
 
     let mut run = row_to_run_for_open(row)?;
     sanitize_run_for_current_process(&state, &mut run);
+    if run.status == RunStatus::Archived { return Ok(Json(run)); }
     engine::preprocess_run_for_current_stage(&state, &mut run, None)
         .await
         .map_err(internal)?;
@@ -270,8 +272,14 @@ async fn delete_run(
     State(state): State<AppState>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let _replay_guard = crate::supervisor::archive::lock_run(run_id).await;
     let run_id_text = run_id.to_string();
     let mut tx = state.db.begin().await.map_err(internal)?;
+    let archived: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs WHERE id = ? AND status = 'archived'")
+        .bind(&run_id_text).fetch_one(&mut *tx).await.map_err(internal)?;
+    if archived > 0 { return Err((axum::http::StatusCode::CONFLICT, "archived workflows cannot be deleted through the live workflow route".into())); }
+    sqlx::query("DELETE FROM workflow_git_archives WHERE run_id = ? AND archived_at IS NULL")
+        .bind(&run_id_text).execute(&mut *tx).await.map_err(internal)?;
 
     sqlx::query("DELETE FROM workflow_events WHERE run_id = ?")
         .bind(&run_id_text)
@@ -285,6 +293,8 @@ async fn delete_run(
         .await
         .map_err(internal)?;
 
+    sqlx::query("DELETE FROM workflow_replay_deltas WHERE run_id = ?")
+        .bind(&run_id_text).execute(&mut *tx).await.map_err(internal)?;
     sqlx::query("DELETE FROM changeset_attempts WHERE run_id = ?")
         .bind(&run_id_text)
         .execute(&mut *tx)
@@ -860,7 +870,8 @@ fn seed_compile_command_context_from_definition(context: &mut Value, definition:
         };
 
         execution_obj.insert("compile_checks".to_string(), json!({
-            "commands": commands
+            "commands": commands,
+            "strategy": step.execution.compile_checks.get("strategy").and_then(Value::as_str).unwrap_or("series")
         }));
     }
 }
@@ -1081,6 +1092,7 @@ fn row_to_run(row: sqlx::sqlite::SqliteRow) -> Result<WorkflowRun, (axum::http::
             "paused" => RunStatus::Paused,
             "complete" | "success" => RunStatus::Success,
             "cancelled" => RunStatus::Cancelled,
+            "archived" => RunStatus::Archived,
             _ => RunStatus::Error,
         },
         current_step_id: row.get("current_step_id"),

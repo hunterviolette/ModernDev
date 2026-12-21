@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod lifecycle;
 pub mod models;
 pub mod patches;
@@ -61,7 +62,7 @@ pub fn available_actions(state: &WorkUnitActionState<'_>) -> Vec<&'static str> {
         actions.push("start_work_unit");
     }
 
-    if !processing && state.workflow_exists && !integrated {
+    if !processing && state.workflow_exists && !integrated && !integration {
         actions.push("regenerate_work_unit");
     }
 
@@ -1114,6 +1115,76 @@ pub async fn dequeue_supervisor_feature(
     }))
 }
 
+pub async fn reorder_supervisor_integration_inputs(
+    state: &AppState,
+    id: Uuid,
+    work_unit_ids: Vec<String>,
+) -> Result<Value> {
+    let mut run = load_supervisor_run(state, id).await?;
+    let mut seen = HashSet::<String>::new();
+    let ordered_ids = work_unit_ids
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .collect::<Vec<_>>();
+
+    if ordered_ids.iter().any(|value| value.is_empty() || !seen.insert(value.clone())) {
+        return Err(anyhow!("integration input order contains empty or duplicate work unit IDs"));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id
+        FROM supervisor_work_units
+        WHERE supervisor_run_id = ?
+          AND kind IN ('feature', 'manual')
+          AND integration_state IN ('included', 'skipped')
+          AND archived_at IS NULL
+        "#,
+    )
+    .bind(id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let existing_ids = rows
+        .into_iter()
+        .map(|row| row.get::<String, _>("id"))
+        .collect::<HashSet<_>>();
+
+    if existing_ids != seen {
+        return Err(anyhow!("integration input order must contain every included or skipped input exactly once"));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    for (position, work_unit_id) in ordered_ids.iter().enumerate() {
+        sqlx::query(
+            r#"
+            UPDATE supervisor_work_units
+            SET integration_position = ?, updated_at = ?
+            WHERE supervisor_run_id = ? AND id = ?
+            "#,
+        )
+        .bind(position as i64)
+        .bind(&now)
+        .bind(id.to_string())
+        .bind(work_unit_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    invalidate_supervisor_integration(state, &mut run).await?;
+    let run = load_supervisor_run(state, id).await?;
+    publish_supervisor_snapshot(state, &run, "supervisor_snapshot", "integration inputs reordered").await?;
+
+    Ok(json!({
+        "ok": true,
+        "action": "reorder_integration_inputs",
+        "work_unit_ids": ordered_ids,
+        "supervisor_run": run
+    }))
+}
+
 pub async fn reorder_supervisor_feature_pool(
     state: &AppState,
     id: Uuid,
@@ -1128,6 +1199,7 @@ pub async fn reorder_supervisor_feature_pool(
         .collect::<Vec<_>>();
 
     let now = Utc::now().to_rfc3339();
+    let mut tx = state.db.begin().await?;
     for (index, feature_id) in feature_ids.iter().enumerate() {
         sqlx::query(
             r#"
@@ -1144,15 +1216,18 @@ pub async fn reorder_supervisor_feature_pool(
         .bind(&now)
         .bind(run.id.to_string())
         .bind(feature_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
+    let run = load_supervisor_run(state, id).await?;
+    publish_supervisor_snapshot(state, &run, "supervisor_snapshot", "feature pool reordered").await?;
 
     Ok(json!({
         "ok": true,
         "action": "reorder_feature_pool",
         "feature_ids": feature_ids,
-        "supervisor_run": load_supervisor_run(state, id).await?
+        "supervisor_run": run
     }))
 }
 
@@ -1775,7 +1850,13 @@ pub async fn refine_supervisor_feature(
 }
 
 async fn delete_supervisor_workflow_run_records(state: &AppState, run_id: Uuid) -> Result<()> {
+    let _replay_guard = archive::lock_run(run_id).await;
     let run_id_text = run_id.to_string();
+    let archived: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_git_archives WHERE run_id = ? AND archived_at IS NOT NULL")
+        .bind(&run_id_text).fetch_one(&state.db).await?;
+    if archived > 0 { return Err(anyhow!("archived workflow history cannot be deleted by a live work-unit action")); }
+    sqlx::query("DELETE FROM workflow_git_archives WHERE run_id = ? AND archived_at IS NULL")
+        .bind(&run_id_text).execute(&state.db).await?;
     let now = Utc::now().to_rfc3339();
 
     sqlx::query("UPDATE supervisor_work_units SET workflow_run_id = NULL, updated_at = ? WHERE workflow_run_id = ?")
@@ -1793,6 +1874,8 @@ async fn delete_supervisor_workflow_run_records(state: &AppState, run_id: Uuid) 
         .bind(&run_id_text)
         .execute(&state.db)
         .await?;
+    sqlx::query("DELETE FROM workflow_replay_deltas WHERE run_id = ?")
+        .bind(&run_id_text).execute(&state.db).await?;
     sqlx::query("DELETE FROM changeset_attempts WHERE run_id = ?")
         .bind(&run_id_text)
         .execute(&state.db)
@@ -2203,8 +2286,7 @@ async fn supervisor_work_unit_workflow_context(
     work_unit: &SupervisorWorkUnitRecord,
     template_id: Uuid,
 ) -> Result<Value> {
-    let workspace = repo_snapshot::workspace_for(&run.root_repo_path, run.id)?;
-    let mut context = supervisor_context(run, &workspace);
+    let mut context = supervisor_context(run);
     let obj = context
         .as_object_mut()
         .ok_or_else(|| anyhow!("supervisor workflow context must be an object"))?;
@@ -2316,6 +2398,8 @@ async fn after_supervisor_work_unit_materialized(
             run.integration_run_id = Some(workflow_run_id);
             run.integration_path = Some(workspace_path.to_string());
             run.final_patch_path = None;
+
+
         }
         SupervisorWorkPoolKind::Manual => {}
     }
@@ -2550,6 +2634,206 @@ fn spawn_supervisor_work_unit_materialization(
     });
 }
 
+pub async fn reconstruct_archived_workflow(
+    state: &AppState,
+    source_archive: archive::Archive,
+    attempt_id: Option<String>,
+    direct: bool,
+) -> Result<Value> {
+    let supervisor_id = source_archive.supervisor_run_id;
+    let _guard = state.supervisor_coordinator.lock(supervisor_id).await;
+    let supervisor = load_supervisor_run(state, supervisor_id).await?;
+    if fs::canonicalize(&supervisor.root_repo_path)? != fs::canonicalize(&source_archive.root_repo_path)? {
+        return Err(anyhow!("archive repository differs from the supervisor repository"));
+    }
+
+    let existing = sqlx::query_scalar::<_, String>(r#"
+        SELECT id
+        FROM supervisor_work_units
+        WHERE supervisor_run_id = ?
+          AND kind = 'manual'
+          AND archived_at IS NULL
+          AND json_extract(context_json, '$.reconstructed_from_run_id') = ?
+        LIMIT 1
+    "#)
+    .bind(supervisor_id.to_string())
+    .bind(source_archive.run_id.to_string())
+    .fetch_optional(&state.db)
+    .await?;
+
+    if let Some(work_unit_id) = existing {
+        return Err(anyhow!(
+            "This archive already has an active reconstructed workflow ({}). Archive or delete it before reconstructing again.",
+            work_unit_id
+        ));
+    }
+
+    let source_run = engine::load_run(state, source_archive.run_id).await?;
+    let template_id = supervisor_pool_template_uuid(&supervisor.context, "manual")
+        .ok_or_else(|| anyhow!("configure a manual workflow template on the supervisor before reconstructing an archive"))?;
+    let definition = workflow_spawn::load_template_definition(state, template_id).await?;
+    let workflow_run_id = Uuid::new_v4();
+    let feature_id = format!("manual-{}", Uuid::new_v4());
+    let work_unit_id = format!("{}:manual:{}", supervisor_id, feature_id);
+    let title = format!("{} (reconstructed)", source_run.title);
+    let checkpoint = attempt_id.clone().unwrap_or_else(|| "final".to_string());
+
+    let workspace = archive::reconstruct(&state.db, source_archive.clone(), attempt_id, direct).await?;
+    let workspace_path = workspace.to_string_lossy().into_owned();
+
+    let registration = async {
+        let shard_id = workspace.file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| anyhow!("reconstructed workspace identifier missing"))?;
+        Uuid::parse_str(shard_id)?;
+
+        let mut baseline = source_archive.baseline.clone();
+        baseline.baseline_commit = repo_snapshot::git(&workspace, &["rev-parse", "HEAD^{commit}"], None)?;
+        let actual_baseline_tree = repo_snapshot::git(&workspace, &["rev-parse", "HEAD^{tree}"], None)?;
+        if actual_baseline_tree != baseline.baseline_tree {
+            return Err(anyhow!("reconstructed workspace baseline differs from the archived baseline"));
+        }
+
+        let baseline_json = serde_json::to_string(&baseline)?;
+        let now = Utc::now().to_rfc3339();
+        let mut context = supervisor_context(&supervisor);
+        context["workflow_type"] = json!("manual");
+        context["pool_key"] = json!("manual");
+        context["work_unit_id"] = json!(&work_unit_id);
+        context["feature_id"] = json!(&feature_id);
+        context["template_id"] = json!(template_id);
+        context["reconstructed_from_run_id"] = json!(source_archive.run_id);
+        context["reconstructed_from_checkpoint"] = json!(&checkpoint);
+        context["reconstructed_at"] = json!(&now);
+
+        let unit_context = json!({
+            "status": "queued",
+            "materialization_state": "materialized",
+            "workflow_type": "manual",
+            "pool_key": "manual",
+            "work_unit_id": work_unit_id,
+            "feature_id": feature_id,
+            "template_id": template_id,
+            "planned_workflow_template_id": template_id,
+            "reconstructed_from_run_id": source_archive.run_id,
+            "reconstructed_from_checkpoint": checkpoint,
+            "reconstructed_at": now
+        });
+
+        workflow_spawn::insert_and_start_run(
+            state,
+            workflow_run_id,
+            &title,
+            &workspace_path,
+            Some(template_id),
+            definition,
+            json!({ "supervisor": context }),
+        ).await?;
+
+        let mut tx = state.db.begin().await?;
+        sqlx::query(r#"
+            INSERT INTO workflow_git_archives (
+                run_id, supervisor_run_id, work_unit_id, kind,
+                root_repo_path, baseline_json
+            ) VALUES (?, ?, ?, 'manual', ?, ?)
+        "#)
+        .bind(workflow_run_id.to_string())
+        .bind(supervisor_id.to_string())
+        .bind(&work_unit_id)
+        .bind(&supervisor.root_repo_path)
+        .bind(&baseline_json)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(r#"
+            INSERT INTO supervisor_work_units (
+                id, supervisor_run_id, feature_id, workflow_run_id,
+                kind, title, state, root_repo_path, workspace_path,
+                shard_id, shard_path, integration_state, priority,
+                waiting_user_input_json, context_json, created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, 'manual', ?, 'queued', ?, ?, ?, ?,
+                'available', 0, '{}', ?, ?, ?
+            )
+        "#)
+        .bind(&work_unit_id)
+        .bind(supervisor_id.to_string())
+        .bind(&feature_id)
+        .bind(workflow_run_id.to_string())
+        .bind(&title)
+        .bind(&supervisor.root_repo_path)
+        .bind(&workspace_path)
+        .bind(shard_id)
+        .bind(&workspace_path)
+        .bind(serde_json::to_string(&unit_context)?)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+
+        let updated = sqlx::query("UPDATE supervisor_runs SET updated_at = ? WHERE id = ? AND archived_at IS NULL")
+            .bind(&now)
+            .bind(supervisor_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(anyhow!("supervisor is no longer available"));
+        }
+        tx.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    }.await;
+
+    if let Err(error) = registration {
+        let cleanup = async {
+            sqlx::query("DELETE FROM workflow_inference_stage_bindings WHERE workflow_run_id = ?")
+                .bind(workflow_run_id.to_string())
+                .execute(&state.db)
+                .await?;
+            delete_supervisor_workflow_run_records(state, workflow_run_id).await?;
+            repo_snapshot::delete_supervisor_workspace_path(
+                &supervisor.root_repo_path,
+                supervisor_id,
+                &workspace_path,
+            )?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        if let Err(cleanup_error) = cleanup {
+            tracing::error!(
+                %workflow_run_id,
+                %workspace_path,
+                error = %cleanup_error,
+                "failed to clean up incomplete workflow reconstruction"
+            );
+        }
+        return Err(error);
+    }
+
+    let publication = async {
+        let supervisor = load_supervisor_run(state, supervisor_id).await?;
+        publish_supervisor_snapshot(
+            state,
+            &supervisor,
+            "supervisor_snapshot",
+            "archived workflow reconstructed into manual pool",
+        ).await
+    }.await;
+    if let Err(error) = publication {
+        tracing::warn!(%supervisor_id, %workflow_run_id, %error, "reconstructed workflow registered but supervisor event publication failed");
+    }
+
+    Ok(json!({
+        "ok": true,
+        "supervisor_run_id": supervisor_id,
+        "workflow_run_id": workflow_run_id,
+        "work_unit_id": work_unit_id,
+        "workspace_path": workspace_path,
+        "pool_kind": "manual",
+        "title": title,
+        "source_workflow_run_id": source_archive.run_id,
+        "checkpoint": checkpoint
+    }))
+}
+
 pub async fn create_supervisor_work_unit(state: &AppState, id: Uuid, request: CreateSupervisorWorkUnitRequest) -> Result<Value> {
     let mut run = load_supervisor_run(state, id).await?;
     let pool_key = pool_key_from_action_kind(request.pool_kind);
@@ -2712,9 +2996,11 @@ pub async fn delete_supervisor_work_unit(state: &AppState, id: Uuid, work_unit_i
 }
 
 pub async fn regenerate_supervisor_work_unit(state: &AppState, id: Uuid, work_unit_id: String) -> Result<Value> {
-    ensure_action_allowed(state, id, &work_unit_id, "regenerate_work_unit").await?;
     let mut run = load_supervisor_run(state, id).await?;
     let work_unit = load_supervisor_work_unit_row(state, id, &work_unit_id).await?;
+    if work_unit.kind != SupervisorWorkPoolKind::Integration {
+        ensure_action_allowed(state, id, &work_unit_id, "regenerate_work_unit").await?;
+    }
 
     if matches!(work_unit.kind, SupervisorWorkPoolKind::Refine | SupervisorWorkPoolKind::Feature)
         && run.selected_planner_id.is_none()
@@ -2722,13 +3008,10 @@ pub async fn regenerate_supervisor_work_unit(state: &AppState, id: Uuid, work_un
         return Err(anyhow!("planner-backed work unit requires a selected supervisor planner"));
     }
 
-    if let Some(workflow_run_id) = work_unit.workflow_run_id {
-        delete_supervisor_workflow_run_records(state, workflow_run_id).await?;
-    }
-
-    if let Some(workspace_path) = work_unit.workspace_path.as_deref().filter(|value| !value.as_os_str().is_empty()) {
-        let workspace_path_text = workspace_path.to_string_lossy();
-        repo_snapshot::delete_supervisor_workspace_path(&run.root_repo_path, run.id, workspace_path_text.as_ref())?;
+    if work_unit.workflow_run_id.is_some() || work_unit.workspace_path.is_some() {
+        lifecycle::retire_supervisor_workflow_by_work_unit(
+            state, run.id, &run.root_repo_path, &work_unit_id, "workflow regenerated", false,
+        ).await?;
     }
 
     if work_unit.kind == SupervisorWorkPoolKind::Refine {
@@ -2765,7 +3048,6 @@ pub async fn regenerate_supervisor_work_unit(state: &AppState, id: Uuid, work_un
             WHERE id = ?
               AND supervisor_run_id = ?
               AND kind = 'integration'
-              AND archived_at IS NULL
             "#,
         )
         .bind(Utc::now().to_rfc3339())
@@ -2790,6 +3072,11 @@ pub async fn regenerate_supervisor_work_unit(state: &AppState, id: Uuid, work_un
                 '$.materialization_state', 'pending',
                 '$.regenerated_at', ?
             ),
+            shard_id = NULL,
+            shard_path = NULL,
+            integration_path = NULL,
+            archived_at = NULL,
+            archived_reason = NULL,
             updated_at = ?
         WHERE id = ?
           AND supervisor_run_id = ?
@@ -2829,17 +3116,131 @@ pub async fn regenerate_supervisor_work_unit(state: &AppState, id: Uuid, work_un
     }))
 }
 
+async fn prepare_integration_work_unit(state: &AppState, run: &mut SupervisorRun, work_unit: &SupervisorWorkUnitRecord) -> Result<()> {
+    let existing_workflow = if let Some(workflow_run_id) = work_unit.workflow_run_id {
+        match engine::load_run(state, workflow_run_id).await {
+            Ok(existing) => {
+                if matches!(existing.status, RunStatus::Running | RunStatus::Queued) {
+                    return Err(anyhow!("integration workflow is already running"));
+                }
+                Some(existing)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    if work_unit.state == SupervisorWorkUnitState::Running && existing_workflow.is_some() {
+        return Err(anyhow!("integration work unit is already running"));
+    }
+
+    let current_tree = repo_snapshot::source_tree_oid(&run.root_repo_path)?;
+    let baseline_matches_source = match work_unit.workspace_path.as_deref() {
+        Some(path) => repo_snapshot::integration_baseline_matches(
+            &run.root_repo_path,
+            path.to_string_lossy().as_ref(),
+            &current_tree,
+        )?,
+        None => false,
+    };
+    let requires_regeneration = (work_unit.workflow_run_id.is_some()
+        || work_unit.workspace_path.is_some())
+        && (existing_workflow.is_none() || !baseline_matches_source);
+
+    if requires_regeneration {
+        tracing::info!(
+            supervisor_id = %run.id,
+            work_unit_id = %work_unit.id,
+            source_tree = %current_tree,
+            baseline_matches_source,
+            workflow_available = existing_workflow.is_some(),
+            "regenerating integration workflow"
+        );
+        regenerate_supervisor_work_unit(state, run.id, work_unit.id.clone()).await?;
+        *run = load_supervisor_run(state, run.id).await?;
+    } else if work_unit.workflow_run_id.is_some() {
+        if let Some(workspace_path) = work_unit.workspace_path.as_deref() {
+            repo_snapshot::reset_integration_workspace(
+                &run.root_repo_path,
+                run.id,
+                workspace_path.to_string_lossy().as_ref(),
+            )?;
+        }
+        tracing::info!(
+            supervisor_id = %run.id,
+            work_unit_id = %work_unit.id,
+            source_tree = %current_tree,
+            "reusing integration workflow with matching source tree"
+        );
+    }
+
+    run.final_patch_path = None;
+    run.merge_report = json!({});
+    run.validation_report = json!({});
+
+    sqlx::query(
+        r#"
+        UPDATE supervisor_work_units
+        SET context_json = json_remove(
+                CASE WHEN json_valid(context_json) THEN context_json ELSE '{}' END,
+                '$.applied_at',
+                '$.final_patch_ref',
+                '$.final_patch_text',
+                '$.final_patch_hash',
+                '$.final_patch_bytes',
+                '$.merge_report',
+                '$.validation_report',
+                '$.integration_apply_available'
+            ),
+            patch_id = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND supervisor_run_id = ?
+          AND kind = 'integration'
+          AND archived_at IS NULL
+        "#,
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(&work_unit.id)
+    .bind(run.id.to_string())
+    .execute(&state.db)
+    .await?;
+
+    run.updated_at = Utc::now();
+    update_supervisor_run(state, run).await?;
+    Ok(())
+}
+
 pub async fn start_supervisor_work_unit(state: &AppState, id: Uuid, work_unit_id: String) -> Result<Value> {
     if work_unit_id.trim().is_empty() {
         return Err(anyhow!("work_unit_id is required"));
     }
 
     let mut run = load_supervisor_run(state, id).await?;
+    let canonical_integration_id = integration_work_unit_id(id);
+    let work_unit_id = if work_unit_id == canonical_integration_id || work_unit_id == "integration" {
+        ensure_supervisor_integration_work_unit(state, &run).await?;
+        canonical_integration_id
+    } else {
+        work_unit_id
+    };
     let work_unit = load_supervisor_work_unit_row(state, id, &work_unit_id).await?;
+
+    if work_unit.kind == SupervisorWorkPoolKind::Integration {
+        prepare_integration_work_unit(state, &mut run, &work_unit).await?;
+    }
+
+    let refreshed_work_unit = if work_unit.kind == SupervisorWorkPoolKind::Integration {
+        load_supervisor_work_unit_row(state, id, &work_unit_id).await?
+    } else {
+        work_unit.clone()
+    };
+
     let workflow_run_id = materialize_supervisor_work_unit(
         state,
         &mut run,
-        &work_unit,
+        &refreshed_work_unit,
     )
     .await?;
 
@@ -3015,6 +3416,30 @@ pub async fn stage_supervisor_work_unit(state: &AppState, id: Uuid, work_unit_id
     .bind(id.to_string())
     .execute(&state.db)
     .await?;
+
+    if integration_state == IntegrationInputState::Included {
+        sqlx::query(
+            r#"
+            UPDATE supervisor_work_units
+            SET integration_position = (
+                SELECT COALESCE(MAX(integration_position), -1) + 1
+                FROM supervisor_work_units
+                WHERE supervisor_run_id = ?
+                  AND integration_state IN ('included', 'skipped')
+                  AND id != ?
+            )
+            WHERE id = ?
+              AND supervisor_run_id = ?
+              AND integration_position IS NULL
+            "#,
+        )
+        .bind(id.to_string())
+        .bind(&work_unit_id)
+        .bind(&work_unit_id)
+        .bind(id.to_string())
+        .execute(&state.db)
+        .await?;
+    }
 
     publish_supervisor_work_unit_patch(
         state,
@@ -3271,14 +3696,6 @@ pub async fn apply_supervisor_work_unit(
         .iter()
         .filter_map(|row| row.get("work_unit_id").and_then(Value::as_str).map(str::to_string))
         .collect::<Vec<_>>();
-    let feature_ids = integrated_inputs
-        .iter()
-        .filter_map(|row| row.get("feature_id").and_then(Value::as_str).map(str::to_string))
-        .filter(|feature_id| !feature_id.trim().is_empty())
-        .collect::<Vec<_>>();
-
-    let source_work_unit_ids_json = serde_json::to_string(&source_work_unit_ids)?;
-    let feature_ids_json = serde_json::to_string(&feature_ids)?;
     let mut tx = state.db.begin().await?;
     let mut archived_workflow_keys = HashSet::new();
     for patch in &workflow_patches {
@@ -3356,49 +3773,6 @@ pub async fn apply_supervisor_work_unit(
             .await?;
     }
 
-    if archive_integrated_workflows {
-        sqlx::query(
-            r#"
-            UPDATE supervisor_work_units
-            SET state = 'archived',
-                integration_state = 'available',
-                archived_at = COALESCE(archived_at, ?),
-                archived_reason = 'integration applied and archived by user',
-                updated_at = ?
-            WHERE supervisor_run_id = ?
-              AND id IN (SELECT value FROM json_each(?))
-              AND kind IN ('feature', 'manual')
-              AND archived_at IS NULL
-            "#,
-        )
-        .bind(&applied_at_text)
-        .bind(&applied_at_text)
-        .bind(run.id.to_string())
-        .bind(&source_work_unit_ids_json)
-        .execute(&mut *tx)
-        .await?;
-
-        if !feature_ids.is_empty() {
-            sqlx::query(
-                r#"
-                UPDATE planner_features
-                SET status = 'archived',
-                    locked_supervisor_run_id = NULL,
-                    locked_at = NULL,
-                    completed_at = COALESCE(completed_at, ?),
-                    updated_at = ?
-                WHERE id IN (SELECT value FROM json_each(?))
-                  AND locked_supervisor_run_id = ?
-                "#,
-            )
-            .bind(&applied_at_text)
-            .bind(&applied_at_text)
-            .bind(&feature_ids_json)
-            .bind(run.id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
 
     sqlx::query(
         "UPDATE supervisor_runs SET status = 'applied', updated_at = ? WHERE id = ? AND archived_at IS NULL",
@@ -3410,16 +3784,32 @@ pub async fn apply_supervisor_work_unit(
 
     tx.commit().await?;
 
+    crate::engine::capabilities::changeset::publish_changeset_event(json!({
+        "repo_ref": run.root_repo_path,
+        "run_id": integration_run_id.to_string(),
+        "source": "supervisor_integration",
+        "supervisor_run_id": run.id.to_string(),
+        "work_unit_id": work_unit_id,
+        "final_patch_hash": patch_hash,
+    }));
+
+    let mut archive_errors = Vec::new();
     if archive_integrated_workflows {
         for source_work_unit_id in &source_work_unit_ids {
-            lifecycle::archive_supervisor_workflow_by_work_unit(
-                state,
-                run.id,
-                &run.root_repo_path,
-                source_work_unit_id,
+            match lifecycle::archive_supervisor_workflow_by_work_unit(
+                state, run.id, &run.root_repo_path, source_work_unit_id,
                 "integration applied and archived by user",
-            )
-            .await?;
+            ).await {
+                Ok(_) => {
+                    sqlx::query("UPDATE planner_features SET status = 'archived', locked_supervisor_run_id = NULL, locked_at = NULL, completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE id = (SELECT feature_id FROM supervisor_work_units WHERE id = ? AND supervisor_run_id = ?) AND locked_supervisor_run_id = ?")
+                        .bind(&applied_at_text).bind(&applied_at_text).bind(source_work_unit_id)
+                        .bind(run.id.to_string()).bind(run.id.to_string()).execute(&state.db).await?;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %source_work_unit_id, "integration applied; source workflow archive failed");
+                    archive_errors.push(json!({"work_unit_id": source_work_unit_id, "error": error.to_string()}));
+                }
+            }
         }
     }
 
@@ -3445,6 +3835,7 @@ pub async fn apply_supervisor_work_unit(
         "applied_at": applied_at_text,
         "source_work_unit_ids": source_work_unit_ids,
         "archive_integrated_workflows": archive_integrated_workflows,
+        "archive_errors": archive_errors,
         "supervisor_run": run
     }))
 }
@@ -3465,7 +3856,7 @@ pub async fn load_supervisor_integration_inputs(state: &AppState, supervisor_id:
           AND archived_at IS NULL
           AND state NOT IN ('cancelled', 'archived')
           AND TRIM(COALESCE(workspace_path, '')) != ''
-        ORDER BY COALESCE(queue_position, 9223372036854775807) ASC, updated_at ASC
+        ORDER BY COALESCE(integration_position, 9223372036854775807) ASC, updated_at ASC, id ASC
         "#,
     )
     .bind(supervisor_id.to_string())
@@ -3532,12 +3923,19 @@ fn supervisor_feature_concurrency(run: &SupervisorRun) -> usize {
 
 
 async fn invalidate_supervisor_integration(state: &AppState, run: &mut SupervisorRun) -> Result<()> {
-    if let Some(integration_run_id) = run.integration_run_id.take() {
-        sqlx::query("UPDATE workflow_runs SET status = 'archived', updated_at = ? WHERE id = ?")
-            .bind(Utc::now().to_rfc3339())
-            .bind(integration_run_id.to_string())
-            .execute(&state.db)
-            .await?;
+    if let Some(integration_run_id) = run.integration_run_id {
+        let work_unit_id: Option<String> = sqlx::query_scalar("SELECT id FROM supervisor_work_units WHERE supervisor_run_id = ? AND workflow_run_id = ? AND archived_at IS NULL")
+            .bind(run.id.to_string()).bind(integration_run_id.to_string()).fetch_optional(&state.db).await?;
+        if let Some(work_unit_id) = work_unit_id {
+            lifecycle::archive_supervisor_workflow_by_work_unit(state, run.id, &run.root_repo_path, &work_unit_id, "integration invalidated").await?;
+            sqlx::query("UPDATE supervisor_work_units SET workflow_run_id = NULL, workspace_path = NULL, shard_path = NULL, integration_path = NULL, patch_id = NULL, state = 'queued', integration_state = 'available', archived_at = NULL, archived_reason = NULL, context_json = json_remove(json_set(context_json, '$.materialization_state', 'pending'), '$.final_patch_text', '$.final_patch_ref', '$.final_patch_hash', '$.final_patch_bytes', '$.applied_at', '$.merge_report', '$.integration_apply_available'), updated_at = ? WHERE id = ? AND supervisor_run_id = ?")
+                .bind(Utc::now().to_rfc3339()).bind(&work_unit_id).bind(run.id.to_string()).execute(&state.db).await?;
+        } else {
+            let already_archived: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_git_archives WHERE run_id = ? AND archived_at IS NOT NULL")
+                .bind(integration_run_id.to_string()).fetch_one(&state.db).await?;
+            if already_archived == 0 { return Err(anyhow!("integration workflow has no archiveable work unit")); }
+        }
+        run.integration_run_id = None;
     }
     run.integration_path = None;
     run.final_patch_path = None;
@@ -3575,6 +3973,7 @@ async fn tick_integration(state: &AppState, run: &mut SupervisorRun) -> Result<(
             run.status = SupervisorStatus::RunningIntegration;
         }
         RunStatus::Error | RunStatus::Cancelled => run.status = SupervisorStatus::Failed,
+        RunStatus::Archived => return Ok(()),
     }
     Ok(())
 }
@@ -3593,14 +3992,11 @@ async fn default_refinement_workflow_template_id(state: &AppState) -> Result<Opt
 }
 
 
-fn supervisor_context(run: &SupervisorRun, workspace: &repo_snapshot::SupervisorWorkspace) -> Value {
+fn supervisor_context(run: &SupervisorRun) -> Value {
     json!({
         "supervisor_run_id": run.id,
         "strategy": run.strategy,
         "root_repo_path": run.root_repo_path,
-        "snapshot_path": workspace.snapshot,
-        "integration_path": workspace.integration,
-        "patches_path": workspace.patches,
         "input_source": "supervisor_work_unit"
     })
 }
@@ -3804,5 +4200,6 @@ fn status_str(value: &RunStatus) -> &'static str {
         RunStatus::Success => "success",
         RunStatus::Error => "error",
         RunStatus::Cancelled => "cancelled",
+        RunStatus::Archived => "archived",
     }
 }

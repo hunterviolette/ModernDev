@@ -242,6 +242,26 @@ pub async fn reconcile_stage_session(
     Ok(true)
 }
 
+async fn record_transport_failure(
+    ctx: &CapabilityContext<'_>,
+    session_id: &str,
+    route: &ResolvedInferenceRoute,
+    input: &ModelInput,
+    error: &anyhow::Error,
+) {
+    let transport = match route.config.transport {
+        InferenceTransport::Api => "api",
+        InferenceTransport::Browser => "browser",
+    };
+    let response = json!({"ok": false, "error_message": format!("{error:#}")});
+    if let Err(record_error) = super::persistence::record_invocation(
+        &ctx.state.db, ctx, session_id, transport, transport, "", input,
+        &response, None, "",
+    ).await {
+        tracing::warn!(error = %record_error, "failed to persist unsuccessful inference input");
+    }
+}
+
 pub struct Inference;
 
 impl Inference {
@@ -316,6 +336,7 @@ impl Inference {
         let execution = match execution {
             Ok(execution) => execution,
             Err(error) if !creating && adapter.is_session_unavailable_error(&error) => {
+                record_transport_failure(ctx, &logical_session.id, route, input, &error).await;
                 session::archive_session(&ctx.state.db, &logical_session.id).await?;
 
                 let previous_session_id = logical_session.id.clone();
@@ -346,6 +367,7 @@ impl Inference {
                 match adapter.create_session(ctx, route, input).await {
                     Ok(execution) => execution,
                     Err(error) => {
+                        record_transport_failure(ctx, &logical_session.id, route, input, &error).await;
                         let _ = session::mark_session_failed(
                             &ctx.state.db,
                             &logical_session.id,
@@ -357,6 +379,7 @@ impl Inference {
                 }
             }
             Err(error) => {
+                record_transport_failure(ctx, &logical_session.id, route, input, &error).await;
                 if creating {
                     let _ = session::mark_session_failed(
                         &ctx.state.db,
@@ -429,6 +452,51 @@ impl Inference {
         }
 
         Ok(payload)
+    }
+}
+
+pub struct DiscoverySession {
+    route: ResolvedInferenceRoute,
+    session: InferenceSession,
+}
+
+impl DiscoverySession {
+    pub async fn new(context: &CapabilityContext<'_>) -> Result<Self> {
+        let mut route = session::resolve_inference_route(context).await?;
+        route.name = format!("Context acquisition: {}", route.name);
+        route.stage_type = format!("context_acquisition:{}", context.step.id);
+        route.existing_session_id = None;
+        route.config.lifecycle = super::InferenceSessionLifecycle::NonPersistent;
+        let run = crate::engine::load_run(context.state, context.run_id).await?;
+        let repository = session::repository_scope_for_run(&run);
+        let session = session::create_session(&context.state.db, &repository, context.run_id, &route).await?;
+        Ok(Self { route, session })
+    }
+
+    pub async fn turn(&mut self, context: &CapabilityContext<'_>, input: &ModelInput) -> Result<String> {
+        context.ensure_active()?;
+        let adapter = adapter_for_transport(&self.route.config.transport);
+        let execution = if self.session.status == "pending" {
+            adapter.create_session(context, &self.route, input).await?
+        } else {
+            adapter.continue_session(context, &self.route, &self.session, input).await?
+        };
+        self.session = session::activate_session(&context.state.db, &self.session.id, execution.transport_state.clone()).await?;
+        let mut payload = execution.metadata.clone();
+        if !payload.is_object() { payload = json!({}); }
+        payload["ok"] = json!(true);
+        payload["text"] = json!(execution.text);
+        let (transport, provider, model) = match self.route.config.transport {
+            InferenceTransport::Api => ("api", self.route.config.api.provider.as_str(), self.route.config.api.model.as_str()),
+            InferenceTransport::Browser => ("browser", "browser", ""),
+        };
+        super::persistence::record_invocation(&context.state.db, context, &self.session.id, transport, provider, model, input, &payload, execution.reported_usage.as_ref(), &execution.text).await?;
+        Ok(execution.text)
+    }
+
+    pub async fn close(self, context: &CapabilityContext<'_>) -> Result<()> {
+        session::archive_session(&context.state.db, &self.session.id).await?;
+        Ok(())
     }
 }
 
