@@ -91,6 +91,7 @@ fn run_status_label(status: &RunStatus) -> &'static str {
         RunStatus::Success => "complete",
         RunStatus::Error => "error",
         RunStatus::Cancelled => "cancelled",
+        RunStatus::Archived => "archived",
     }
 }
 
@@ -432,6 +433,7 @@ fn run_status_name(status: RunStatus) -> &'static str {
         RunStatus::Success => "success",
         RunStatus::Error => "error",
         RunStatus::Cancelled => "cancelled",
+        RunStatus::Archived => "archived",
     }
 }
 
@@ -515,7 +517,7 @@ pub async fn validate_workflow_action_request(
         return Ok(());
     }
 
-    if matches!(run.status, RunStatus::Cancelled)
+    if matches!(run.status, RunStatus::Archived | RunStatus::Cancelled)
         || matches!(run.status, RunStatus::Success) && !action_allows_completed_workflow(action)
     {
         return Err(anyhow!(
@@ -1088,6 +1090,10 @@ pub(crate) async fn run_workflow_runtime(
                             fail_runtime_workflow(state, run_id, reason.as_str(), "Workflow execution was cancelled.").await?;
                             return Ok(());
                         }
+                        WorkflowRuntimeCommand::RetireIdle { reply } => {
+                            let _ = reply.send(true);
+                            return Ok(());
+                        }
                         WorkflowRuntimeCommand::Archive => {
                             force_wait_run(state, run_id).await?;
                             return Ok(());
@@ -1164,6 +1170,9 @@ pub(crate) async fn run_workflow_runtime(
                             requested_step_id = step_id;
                         }
                         WorkflowRuntimeCommand::Resume => {}
+                        WorkflowRuntimeCommand::RetireIdle { reply } => {
+                            let _ = reply.send(false);
+                        }
                         WorkflowRuntimeCommand::Archive => {
                             force_wait_run(state, run_id).await?;
                             return Ok(());
@@ -1628,5 +1637,6 @@ fn format_run_status(status: &RunStatus) -> &'static str {
         RunStatus::Success => "complete",
         RunStatus::Error => "error",
         RunStatus::Cancelled => "cancelled",
+        RunStatus::Archived => "archived",
     }
 }

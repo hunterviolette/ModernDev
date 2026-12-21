@@ -192,6 +192,11 @@ fn compile_stage(
     }
 
     let mut step: WorkflowStepDefinition = serde_json::from_value(step_value).map_err(|err| err.to_string())?;
+    if stages::stage_supports_capability(&step, "inference") {
+        crate::engine::capabilities::inference::stage_support::validate_inference_settings(
+            step.execution_logic.get("automation").unwrap_or(&Value::Null),
+        ).map_err(|err| format!("{}: {}", stage.step_type, err))?;
+    }
     planner::normalize_planner_features(&mut step, global_state, repo_ref);
     normalize_compile_commands_from_text(&mut step);
     Ok(step)
@@ -632,8 +637,7 @@ fn default_globals() -> WorkflowGlobalConfig {
                 "schema_armed": false,
                 "auto_apply_armed": false
             },
-            "sap/import": {},
-            "sap/export": {},
+            "integrations": {},
             "qa_environment": crate::engine::runtime_tools::QaStageSpec::default()
         }),
         automation: json!({}),
@@ -641,7 +645,7 @@ fn default_globals() -> WorkflowGlobalConfig {
     }
 }
 
-fn base_stage_template(step_type: &str, label: &str, automation_mode: AutomationMode) -> WorkflowStepDefinition {
+pub(crate) fn base_stage_template(step_type: &str, label: &str, automation_mode: AutomationMode) -> WorkflowStepDefinition {
     WorkflowStepDefinition {
         id: step_type.to_string(),
         name: label.to_string(),
@@ -728,7 +732,6 @@ pub(crate) fn design_descriptor() -> WorkflowStageDescriptor {
             label: "Design".to_string(),
             fields: vec![
                 text_field("prompt.user_input", "User input", "prompt.user_input", ""),
-                text_field("automation.empty_user_input_default", "Empty user input default", "execution_logic.automation.empty_user_input_default", ""),
             ],
         }],
         available_governance_policies: vec![],
@@ -793,7 +796,6 @@ pub(crate) fn code_descriptor() -> WorkflowStageDescriptor {
             label: "Code".to_string(),
             fields: vec![
                 text_field("prompt.user_input", "User input", "prompt.user_input", ""),
-                text_field("automation.empty_user_input_default", "Empty user input default", "execution_logic.automation.empty_user_input_default", ""),
                 bool_field("automation.auto_apply_changeset", "Auto apply changeset", "execution_logic.automation.auto_apply_changeset", true),
             ],
         }],
@@ -943,110 +945,8 @@ pub(crate) fn review_descriptor() -> WorkflowStageDescriptor {
     }
 }
 
-pub(crate) fn sap_import_descriptor() -> WorkflowStageDescriptor {
-    let mut template = base_stage_template("sap_import", "SAP Import", AutomationMode::Automatic);
-    template.execution_logic = json!({
-        "kind": "sap_import_stage_policy"
-    });
-    template.execution_plan = vec![capability_node("sap/import")];
 
-    WorkflowStageDescriptor {
-        step_type: "sap_import".to_string(),
-        label: "SAP Import".to_string(),
-        category: "sap".to_string(),
-        description: "Import SAP content through backend-owned stage descriptors and compile flow.".to_string(),
-        definition_template: template,
-        editable_fields: vec![WorkflowStageFieldGroup {
-            key: "sap_import".to_string(),
-            label: "SAP Import".to_string(),
-            fields: vec![
-                text_field("package_name", "Package name", "config.sap_import.package_name", ""),
-                bool_field("include_subpackages", "Include subpackages", "config.sap_import.include_subpackages", true),
-                bool_field("include_xml_artifacts", "Include XML artifacts", "config.sap_import.include_xml_artifacts", false),
-                text_field("object_uris_text", "Object URIs", "config.sap_import.object_uris_text", ""),
-                text_field("connection.base_url", "ADT base URL", "config.sap_import.connection.base_url", ""),
-                text_field("connection.client", "SAP client", "config.sap_import.connection.client", ""),
-                text_field("connection.auth_type", "Auth type", "config.sap_import.connection.auth_type", "basic"),
-                text_field("connection.username", "Username", "config.sap_import.connection.username", ""),
-                text_field("connection.password", "Password", "config.sap_import.connection.password", ""),
-                text_field("connection.authorization", "Authorization header", "config.sap_import.connection.authorization", ""),
-                text_field("connection.cookie_header", "Cookie header", "config.sap_import.connection.cookie_header", ""),
-                text_field("connection.bridge_dir", "ADT bridge dir", "config.sap_import.connection.bridge_dir", "adt-bridge"),
-            ],
-        }],
-        available_governance_policies: vec![],
-        routes: default_routes("sap_export", "sap_import", "sap_import"),
-    }
-}
 
-pub(crate) fn sap_syntax_descriptor() -> WorkflowStageDescriptor {
-    let mut template = base_stage_template("sap_syntax", "SAP Syntax", AutomationMode::Automatic);
-    template.execution_logic = json!({
-        "kind": "sap_syntax_stage_policy"
-    });
-    template.execution_plan = vec![capability_node_with_config("sap/export", json!({ "mode": "syntax" }))];
-
-    WorkflowStageDescriptor {
-        step_type: "sap_syntax".to_string(),
-        label: "SAP Syntax".to_string(),
-        category: "sap".to_string(),
-        description: "Push inactive SAP artifacts and run backend-owned syntax validation against unstaged worktree changes.".to_string(),
-        definition_template: template,
-        editable_fields: vec![WorkflowStageFieldGroup {
-            key: "sap_syntax".to_string(),
-            label: "SAP Syntax".to_string(),
-            fields: vec![
-                text_field("manifest_paths_text", "Manifest paths", "config.sap_syntax.manifest_paths_text", ""),
-                text_field("corr_nr", "Transport request", "config.sap_syntax.corr_nr", ""),
-                text_field("connection.base_url", "ADT base URL", "config.sap_syntax.connection.base_url", ""),
-                text_field("connection.client", "SAP client", "config.sap_syntax.connection.client", ""),
-                text_field("connection.auth_type", "Auth type", "config.sap_syntax.connection.auth_type", "basic"),
-                text_field("connection.username", "Username", "config.sap_syntax.connection.username", ""),
-                text_field("connection.password", "Password", "config.sap_syntax.connection.password", ""),
-                text_field("connection.authorization", "Authorization header", "config.sap_syntax.connection.authorization", ""),
-                text_field("connection.cookie_header", "Cookie header", "config.sap_syntax.connection.cookie_header", ""),
-                text_field("connection.bridge_dir", "ADT bridge dir", "config.sap_syntax.connection.bridge_dir", "adt-bridge"),
-            ],
-        }],
-        available_governance_policies: vec![],
-        routes: default_routes("review", "sap_syntax", "sap_syntax"),
-    }
-}
-
-pub(crate) fn sap_export_descriptor() -> WorkflowStageDescriptor {
-    let mut template = base_stage_template("sap_export", "SAP Export", AutomationMode::Automatic);
-    template.execution_logic = json!({
-        "kind": "sap_export_stage_policy"
-    });
-    template.execution_plan = vec![capability_node_with_config("sap/export", json!({ "mode": "export" }))];
-
-    WorkflowStageDescriptor {
-        step_type: "sap_export".to_string(),
-        label: "SAP Export".to_string(),
-        category: "sap".to_string(),
-        description: "Activate SAP artifacts through backend-owned stage descriptors using unstaged worktree changes.".to_string(),
-        definition_template: template,
-        editable_fields: vec![WorkflowStageFieldGroup {
-            key: "sap_export".to_string(),
-            label: "SAP Export".to_string(),
-            fields: vec![
-                text_field("manifest_paths_text", "Manifest paths", "config.sap_export.manifest_paths_text", ""),
-                bool_field("auto_activate", "Auto activate", "config.sap_export.auto_activate", true),
-                text_field("corr_nr", "Transport request", "config.sap_export.corr_nr", ""),
-                text_field("connection.base_url", "ADT base URL", "config.sap_export.connection.base_url", ""),
-                text_field("connection.client", "SAP client", "config.sap_export.connection.client", ""),
-                text_field("connection.auth_type", "Auth type", "config.sap_export.connection.auth_type", "basic"),
-                text_field("connection.username", "Username", "config.sap_export.connection.username", ""),
-                text_field("connection.password", "Password", "config.sap_export.connection.password", ""),
-                text_field("connection.authorization", "Authorization header", "config.sap_export.connection.authorization", ""),
-                text_field("connection.cookie_header", "Cookie header", "config.sap_export.connection.cookie_header", ""),
-                text_field("connection.bridge_dir", "ADT bridge dir", "config.sap_export.connection.bridge_dir", "adt-bridge"),
-            ],
-        }],
-        available_governance_policies: vec![],
-        routes: default_routes("", "sap_export", "sap_export"),
-    }
-}
 
 fn capability_node(key: &str) -> StageExecutionNode {
     StageExecutionNode {
@@ -1061,7 +961,7 @@ fn capability_node(key: &str) -> StageExecutionNode {
     }
 }
 
-fn capability_node_with_config(key: &str, config: Value) -> StageExecutionNode {
+pub(crate) fn capability_node_with_config(key: &str, config: Value) -> StageExecutionNode {
     StageExecutionNode {
         kind: StageExecutionNodeKind::Capability,
         key: key.to_string(),
@@ -1087,7 +987,7 @@ fn capability_node_after(key: &str, run_after: Vec<&str>) -> StageExecutionNode 
     }
 }
 
-fn default_routes(on_success: &str, on_error: &str, on_paused: &str) -> Vec<WorkflowStageRoute> {
+pub(crate) fn default_routes(on_success: &str, on_error: &str, on_paused: &str) -> Vec<WorkflowStageRoute> {
     vec![
         WorkflowStageRoute {
             key: "on_success".to_string(),
@@ -1133,7 +1033,7 @@ fn visible_when(mut field: WorkflowStageField, path: &str, equals: Value) -> Wor
     field
 }
 
-fn bool_field(key: &str, label: &str, bind_to: &str, default: bool) -> WorkflowStageField {
+pub(crate) fn bool_field(key: &str, label: &str, bind_to: &str, default: bool) -> WorkflowStageField {
     WorkflowStageField {
         key: key.to_string(),
         label: label.to_string(),
@@ -1163,7 +1063,7 @@ fn int_field(key: &str, label: &str, bind_to: &str, default: i64) -> WorkflowSta
     }
 }
 
-fn text_field(key: &str, label: &str, bind_to: &str, default: &str) -> WorkflowStageField {
+pub(crate) fn text_field(key: &str, label: &str, bind_to: &str, default: &str) -> WorkflowStageField {
     let multiline = key.ends_with("commands_text")
         || key.ends_with("manifest_paths_text")
         || key.ends_with("empty_user_input_default");

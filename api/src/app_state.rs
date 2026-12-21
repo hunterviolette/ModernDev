@@ -54,6 +54,8 @@ pub struct AppState {
     pub repo_sync: RepoSyncRuntime,
     pub runtime_endpoints: RuntimeEndpointManager,
     pub qa_reverse_proxy: QaReverseProxy,
+    pub sap_connections: crate::development::sap::connections::SapConnectionManager,
+    pub(crate) local_execution_principal: Option<String>,
 }
 
 impl AppState {
@@ -75,6 +77,8 @@ impl AppState {
             repo_sync: RepoSyncRuntime::default(),
             runtime_endpoints: RuntimeEndpointManager::default(),
             qa_reverse_proxy: QaReverseProxy::default(),
+            sap_connections: crate::development::sap::connections::SapConnectionManager::default(),
+            local_execution_principal: None,
         }
     }
 

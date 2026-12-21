@@ -1,9 +1,11 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { DevelopmentIntegrations, normalizeSapConfig, type SapWorkflowConfig } from './Capabilities/DevelopmentIntegrations';
 import { RepoSync } from './Capabilities/RepoSync';
 import { Automation, type AutomationProfile } from './Capabilities/Automation';
 import {
   getRun,
   getWorkflowBuilderCatalog,
+  getDevelopmentIntegrations,
   patchWorkflowGlobalState,
   type WorkflowAutomationControlDescriptor,
   type WorkflowTemplateDefinition,
@@ -11,6 +13,8 @@ import {
 import { Badge, Button, Card, Group, Modal, SimpleGrid, Stack, Text, Title } from '@mantine/core';
 
 type GlobalCapabilitiesPanelProps = {
+  workflowRunId: string | null;
+  onSapSaved: (runId: string) => Promise<void>;
   onOpenInference: () => void;
   onOpenRepoFragment: () => void;
   onOpenChangesetSchema: () => void;
@@ -63,6 +67,74 @@ function ArmedBadge(props: { armed: boolean }) {
       {props.armed ? 'Armed' : 'Not armed'}
     </Badge>
   );
+}
+
+function SapDevelopmentCapability({ runId, onSaved }: { runId: string; onSaved: (runId: string) => Promise<void> }) {
+  const [opened, setOpened] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [config, setConfig] = useState<SapWorkflowConfig | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (opened) return;
+    let disposed = false;
+    setLoading(true);
+    setError(null);
+    void getDevelopmentIntegrations(runId).then(result => {
+      if (disposed) return;
+      const integration = result.integrations.find(item => item.id === 'sap');
+      if (!integration) {
+        setConfig(null);
+        setError('SAP development integration is unavailable');
+        return;
+      }
+      setConfig(normalizeSapConfig(integration.config));
+    }).catch(reason => {
+      if (!disposed) {
+        setConfig(null);
+        setError(String(reason));
+      }
+    }).finally(() => {
+      if (!disposed) setLoading(false);
+    });
+    return () => { disposed = true; };
+  }, [runId, opened]);
+
+  const label = loading ? 'Loading' : error || !config ? 'Unavailable' : config.enabled ? 'Enabled' : 'Disabled';
+  const color = !loading && !error && config?.enabled ? 'green' : 'gray';
+
+  return <>
+    <CapabilityCard
+      eyebrow="Development"
+      title="SAP Development"
+      description="Configure SAP repository context, syntax validation and transport delivery for this workflow."
+      buttonLabel="Configure SAP"
+      onClick={() => setOpened(true)}
+      badge={<Badge color={color} variant="light">{label}</Badge>}
+    />
+    <Modal
+      opened={opened}
+      onClose={() => { if (!saving) setOpened(false); }}
+      closeOnEscape={!saving}
+      closeOnClickOutside={!saving}
+      withCloseButton={!saving}
+      title="SAP Development"
+      size="lg"
+      centered
+    >
+      {opened && <DevelopmentIntegrations
+        key={runId}
+        runId={runId}
+        onSavingChange={setSaving}
+        onCancel={() => setOpened(false)}
+        onSaved={async () => {
+          await onSaved(runId);
+          setOpened(false);
+        }}
+      />}
+    </Modal>
+  </>;
 }
 
 export function GlobalCapabilitiesPanel(props: GlobalCapabilitiesPanelProps) {
@@ -184,6 +256,8 @@ export function GlobalCapabilitiesPanel(props: GlobalCapabilitiesPanelProps) {
       setAutomationSaving(false);
     }
   }
+
+  const sapRunId = props.workflowRunId;
 
   const repoSyncBadge = repoSyncPaired
     ? { label: repoSyncEnabled ? 'Active' : 'Paired', color: repoSyncEnabled ? 'green' : 'blue' }
@@ -336,6 +410,7 @@ export function GlobalCapabilitiesPanel(props: GlobalCapabilitiesPanelProps) {
             </Badge>
           }
         />
+        {sapRunId && <SapDevelopmentCapability key={sapRunId} runId={sapRunId} onSaved={props.onSapSaved} />}
       </SimpleGrid>
 
       <RepoSync

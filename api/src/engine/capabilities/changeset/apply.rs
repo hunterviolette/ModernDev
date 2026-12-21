@@ -219,6 +219,8 @@ pub async fn execute(
         .unwrap_or("workflow")
         .to_string();
     let target = resolve_apply_changeset_target(ctx, config)?;
+    let run_id = ctx.run_id.to_string();
+    let replay = crate::supervisor::archive::begin_changeset(&ctx.state.db, Some(run_id.as_str()), &target.repo_ref).await?;
     let started = Instant::now();
 
     let result = match normalize_changeset_payload_text(&payload_text) {
@@ -279,30 +281,28 @@ pub async fn execute(
         }));
     }
 
-    match log_changeset_attempt(
+    let (replay_delta, replay_error) = match replay.finish() {
+        Ok(delta) => (delta, None),
+        Err(error) => (None, Some(format!("{:#}", error))),
+    };
+    if let Some(error) = replay_error.as_ref() {
+        result["archive_replay_error"] = json!(error);
+    }
+    let attempt_id = log_changeset_attempt(
         ctx,
         &target,
         &source,
         &payload_text,
         &result,
         started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-    ).await {
-        Ok(attempt_id) => {
-            if let Some(obj) = result.as_object_mut() {
-                obj.insert("changeset_attempt_id".to_string(), Value::String(attempt_id));
-            }
-        }
-        Err(err) => {
-            tracing::error!(
-                run_id = %ctx.run_id,
-                step_id = %ctx.step.id.as_str(),
-                repo_ref = %target.repo_ref.as_str(),
-                git_ref = %target.git_ref.as_str(),
-                source = %source,
-                error = %format!("{:#}", err),
-                "changeset applied, but failed to persist changeset attempt log"
-            );
-        }
+        replay_delta,
+    ).await?;
+    drop(replay);
+    if let Some(error) = replay_error {
+        bail!("changeset attempt saved but replay capture failed: {}", error);
+    }
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("changeset_attempt_id".to_string(), Value::String(attempt_id));
     }
 
     let ok = result
@@ -656,6 +656,7 @@ async fn log_changeset_attempt(
     payload_text: &str,
     result: &Value,
     duration_ms: i64,
+    replay_delta: Option<crate::supervisor::archive::ReplayDelta>,
 ) -> Result<String> {
     let normalized_payload = result
         .get("normalized_payload")
@@ -682,6 +683,7 @@ async fn log_changeset_attempt(
         },
         result,
         file_effects,
+        replay_delta,
     )
     .await
 }

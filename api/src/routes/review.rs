@@ -605,6 +605,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/review/unstage", post(review_unstage))
         .route("/api/workflow-runs/:run_id/review/status", get(workflow_review_status))
         .route("/api/workflow-runs/:run_id/review/cumulative-diff", get(workflow_review_cumulative_diff))
+        .route("/api/workflow-runs/:run_id/archive", get(workflow_archive))
+        .route("/api/workflow-runs/:run_id/archive/reconstruct", post(workflow_archive_reconstruct))
         .route("/api/workflow-runs/:run_id/review/diff", get(workflow_review_diff))
         .route("/api/workflow-runs/:run_id/review/diff/manifest", get(workflow_review_diff_manifest))
         .route("/api/workflow-runs/:run_id/review/stage", post(workflow_review_stage))
@@ -636,6 +638,12 @@ async fn workflow_review_cumulative_diff(
     State(state): State<AppState>,
     Path(run_id): Path<uuid::Uuid>,
 ) -> Result<Json<ReviewCumulativeDiffResponse>, (axum::http::StatusCode, String)> {
+    if let Some((summary, baseline_tree, final_tree)) = crate::supervisor::archive::load_summary(&state.db, run_id).await.map_err(internal)? {
+        return Ok(Json(ReviewCumulativeDiffResponse {
+            ok: true, files: summary.files, additions: summary.additions, deletions: summary.deletions,
+            from_ref: baseline_tree, to_ref: final_tree,
+        }));
+    }
     let scope = resolve_workflow_scope(&state, run_id).await?;
     let repo = PathBuf::from(&scope.repo_ref);
     let mut stats = git_cumulative_diff_stats(&repo).map_err(internal)?;
@@ -657,6 +665,36 @@ async fn workflow_review_cumulative_diff(
         from_ref: "HEAD".to_string(),
         to_ref: "WORKTREE".to_string(),
     }))
+}
+
+async fn workflow_archive(
+    State(state): State<AppState>, Path(run_id): Path<uuid::Uuid>,
+) -> Result<Json<crate::supervisor::archive::Archive>, (axum::http::StatusCode, String)> {
+    let archive = crate::supervisor::archive::load(&state.db, run_id).await.map_err(internal)?
+        .ok_or_else(|| (axum::http::StatusCode::NOT_FOUND, "workflow archive unavailable".into()))?;
+    Ok(Json(archive))
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveReconstructionQuery {
+    attempt_id: Option<String>,
+    #[serde(default)]
+    direct: bool,
+}
+
+async fn workflow_archive_reconstruct(
+    State(state): State<AppState>, Path(run_id): Path<uuid::Uuid>,
+    Query(query): Query<ArchiveReconstructionQuery>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let archive = crate::supervisor::archive::load(&state.db, run_id).await.map_err(internal)?
+        .ok_or_else(|| (axum::http::StatusCode::NOT_FOUND, "workflow archive unavailable".into()))?;
+    let result = crate::supervisor::reconstruct_archived_workflow(
+        &state,
+        archive,
+        query.attempt_id,
+        query.direct,
+    ).await.map_err(internal)?;
+    Ok(Json(result))
 }
 
 async fn workflow_review_diff(

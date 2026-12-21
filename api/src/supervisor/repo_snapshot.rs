@@ -14,7 +14,7 @@ pub fn workspace_for(root_repo_path: &str) -> Result<SupervisorWorkspace> {
     })
 }
 
-fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+pub(super) fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(root).args(args);
     if let Some(index) = index {
@@ -27,10 +27,11 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn source_tree(root: &Path) -> Result<String> {
+pub(super) fn source_tree(root: &Path) -> Result<String> {
     let index = std::env::temp_dir().join(format!("mdev-snapshot-{}.index", Uuid::new_v4()));
     let result = (|| -> Result<String> {
-        git(root, &["read-tree", "HEAD"], Some(&index))?;
+        let current_index_tree = git(root, &["write-tree"], None)?;
+        git(root, &["read-tree", &current_index_tree], Some(&index))?;
         git(root, &["add", "-A"], Some(&index))?;
         git(root, &["write-tree"], Some(&index))
     })();
@@ -44,10 +45,18 @@ pub fn source_tree_oid(root_repo_path: &str) -> Result<String> {
 
 fn snapshot_commit(root: &Path) -> Result<String> {
     let tree = source_tree(root)?;
+    let upstream = git(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"], None)
+        .ok().filter(|reference| reference.starts_with("refs/remotes/"))
+        .or_else(|| git(root, &["symbolic-ref", "refs/remotes/origin/HEAD"], None).ok());
+    let (base, base_ref) = match upstream {
+        Some(reference) => (git(root, &["rev-parse", &format!("{}^{{commit}}", reference)], None)?, reference),
+        None => (git(root, &["rev-parse", "HEAD^{commit}"], None)?, "HEAD (local fallback; no remote tracking ref)".to_string()),
+    };
     git(root, &[
         "-c", "user.name=mdev supervisor",
         "-c", "user.email=mdev-supervisor@example.invalid",
-        "commit-tree", &tree, "-m", "supervisor source snapshot",
+        "commit-tree", &tree, "-p", &base, "-m", "supervisor source snapshot",
+        "-m", &format!("mdev-base-ref: {}", base_ref),
     ], None)
 }
 

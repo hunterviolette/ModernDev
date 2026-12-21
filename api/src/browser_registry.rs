@@ -70,7 +70,22 @@ pub fn resolve_browser_executable(configured: &str) -> Option<String> {
     discovered_browser_paths().into_iter().next()
 }
 
-pub fn resolve_adt_browser_executable() -> Option<String> {
-    let configured = std::env::var("MDEV_BROWSER_EXECUTABLE").unwrap_or_default();
-    resolve_browser_executable(&configured)
+pub fn apply_app_browser_defaults(
+    config: &mut crate::engine::capabilities::inference::BrowserConfig,
+    settings: &serde_json::Value,
+) {
+    if let Some(executable) = settings.get("edge_executable_path").and_then(serde_json::Value::as_str).map(str::trim).filter(|value| !value.is_empty()) {
+        config.edge_executable = executable.to_owned();
+    } else if config.edge_executable.trim().is_empty() {
+        config.edge_executable = std::env::var("MDEV_BROWSER_EXECUTABLE").unwrap_or_default();
+    }
+
+    if let Some(cdp_url) = settings.get("default_cdp_url").and_then(serde_json::Value::as_str).map(str::trim).filter(|value| !value.is_empty()) {
+        config.cdp_url = cdp_url.to_owned();
+    }
+
+    if let Some(auto_launch) = settings.get("launch_on_connect").and_then(serde_json::Value::as_bool) {
+        config.auto_launch_edge = auto_launch;
+    }
 }
+

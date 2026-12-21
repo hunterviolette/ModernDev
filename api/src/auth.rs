@@ -66,9 +66,21 @@ pub struct AuthenticatedUser {
 }
 
 #[derive(Debug, Clone)]
-struct RequestAuth {
+pub(crate) struct RequestAuth {
     auth_enabled: bool,
     user: Option<AuthenticatedUser>,
+}
+
+pub(crate) const LOCAL_PRINCIPAL: &str = "local-user";
+
+impl RequestAuth {
+    pub(crate) fn principal(&self) -> Option<String> {
+        if self.auth_enabled {
+            self.user.as_ref().map(|user| user.id.clone())
+        } else {
+            Some(LOCAL_PRINCIPAL.to_owned())
+        }
+    }
 }
 
 #[derive(Debug)]

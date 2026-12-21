@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 use crate::models::WorkflowStepDefinition;
 
-use super::{
+use crate::engine::stages::{
     configured_execution_plan,
     Stage,
     StageCapabilities,
@@ -16,7 +16,7 @@ pub struct SapExportStage;
 pub static STAGE: SapExportStage = SapExportStage;
 
 inventory::submit! {
-    super::StageRegistration::new(&STAGE)
+    crate::engine::stages::StageRegistration::new(&STAGE)
 }
 
 impl Stage for SapExportStage {
@@ -25,11 +25,15 @@ impl Stage for SapExportStage {
     }
 
     fn descriptor(&self) -> crate::models::WorkflowStageDescriptor {
-        crate::routes::sap_export_descriptor()
+        super::descriptors::export_descriptor()
     }
 
     fn capabilities(&self) -> StageCapabilities {
         StageCapabilities::new(["sap/export"])
+    }
+
+    fn capability_branch_patch(&self, capability: &str, mode: &str, results: &[Value]) -> Option<Value> {
+        if capability == "sap/export" && mode == "sap_execution_state" { Some(build_sap_execution_patch(results)) } else { None }
     }
 
     fn prepare_state(

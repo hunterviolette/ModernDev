@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 pub struct SapAdtObjectManifest {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub baseline_sha256: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub local_sha256: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub staged_sha256: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_environment: Option<String>,
     #[serde(default)]
     pub metadata_uri: String,
     #[serde(default)]
@@ -22,6 +32,8 @@ pub struct SapAdtObjectManifest {
     pub resources: Vec<SapAdtManifestResource>,
     #[serde(skip_serializing, default)]
     pub documents: Vec<SapAdtManifestDocument>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationships: Vec<super::metadata::Relationship>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -82,9 +94,9 @@ impl SapAdtObjectManifest {
     pub fn primary_resource_id(&self) -> Option<String> {
         self.resources
             .iter()
-            .find(|resource| resource.editable)
+            .find(|resource| resource.id == "main" && resource.readable)
+            .or_else(|| self.resources.iter().find(|resource| resource.editable))
             .or_else(|| self.resources.iter().find(|resource| resource.readable))
-            .or_else(|| self.resources.first())
             .map(|resource| resource.id.clone())
     }
 

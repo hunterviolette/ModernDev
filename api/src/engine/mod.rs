@@ -447,6 +447,7 @@ pub async fn load_run(state: &AppState, run_id: Uuid) -> Result<WorkflowRun> {
             "paused" => RunStatus::Paused,
             "complete" | "success" => RunStatus::Success,
             "cancelled" => RunStatus::Cancelled,
+            "archived" => RunStatus::Archived,
             _ => RunStatus::Error,
         },
         current_step_id: row.get("current_step_id"),
@@ -866,6 +867,14 @@ pub async fn patch_stage_state(state: &AppState, run_id: Uuid, step_id: &str, pa
     };
     strip_automation_owned_inference_enabled_flags(&mut stage_payload);
 
+    let step = selected_step.as_ref().ok_or_else(|| anyhow!("unknown step_id {}", step_id))?;
+    capabilities::inference::stage_support::persist_stage_settings(
+        step,
+        root,
+        &mut stage_payload,
+    )?;
+
+
     {
         let global_state = root.entry("global_state".to_string()).or_insert_with(|| json!({}));
         let global_state_obj = global_state.as_object_mut().ok_or_else(|| anyhow!("global_state must be object"))?;
@@ -1003,7 +1012,7 @@ pub(crate) async fn update_run_status(
     let status_str = status_str.trim_matches('"').to_string();
 
     sqlx::query(
-        "UPDATE workflow_runs SET status = ?, current_step_id = ?, updated_at = ? WHERE id = ?",
+        "UPDATE workflow_runs SET status = ?, current_step_id = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
     )
     .bind(status_str)
     .bind(current_step_id)
@@ -1072,7 +1081,7 @@ async fn update_run_context(
     context: &Value,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE workflow_runs SET context_json = ?, updated_at = ? WHERE id = ?",
+        "UPDATE workflow_runs SET context_json = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
     )
     .bind(serde_json::to_string_pretty(context)?)
     .bind(Utc::now().to_rfc3339())

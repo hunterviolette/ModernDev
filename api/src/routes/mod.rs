@@ -10,14 +10,13 @@ mod inference_sessions;
 mod repo_tree;
 mod repo_sync;
 mod runs;
-mod sap;
 mod review;
-mod settings;
+pub(crate) mod settings;
 mod planner;
 mod processes;
 mod supervisor;
 mod templates;
-mod workflow_builder;
+pub(crate) mod workflow_builder;
 pub(crate) use workflow_builder::{
     code_descriptor,
     compile_descriptor,
@@ -27,9 +26,6 @@ pub(crate) use workflow_builder::{
     normalize_qa_environment,
     qa_descriptor,
     review_descriptor,
-    sap_export_descriptor,
-    sap_import_descriptor,
-    sap_syntax_descriptor,
 };
 mod workflow_scope;
 
@@ -49,7 +45,7 @@ pub fn router() -> Router<crate::app_state::AppState> {
         .merge(review::router())
         .merge(workflow_builder::router())
         .merge(runs::router())
-        .merge(sap::router())
+        .merge(crate::development::hooks::router())
         .merge(filesystem::router())
         .merge(event_chains::router())
         .merge(supervisor_projection::router())

@@ -132,7 +132,7 @@ export type InferenceConfigPanel = {
   stage_mappings: InferenceConfigPanelStageMapping[];
 };
 
-export type OpenAiModelsResponse = {
+export type ProviderModelsResponse = {
   ok: boolean;
   models: string[];
 };
@@ -505,7 +505,7 @@ export type WorkflowTemplate = {
   updated_at: string;
 };
 
-export type WorkflowRunStatus = 'draft' | 'queued' | 'running' | 'waiting' | 'paused' | 'success' | 'complete' | 'error' | 'cancelled';
+export type WorkflowRunStatus = 'draft' | 'queued' | 'running' | 'waiting' | 'paused' | 'success' | 'complete' | 'error' | 'cancelled' | 'archived';
 
 export type InferenceTransport = string;
 
@@ -804,14 +804,34 @@ export type RepoValidateResponse = {
 };
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init
-  });
-  if (!res.ok) {
-    throw new Error(await res.text());
+  const method = init?.method ?? 'GET';
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
   }
-  return res.json() as Promise<T>;
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+  const res = await fetch(path, {
+    ...init,
+    headers
+  });
+  const contentType = res.headers.get('content-type') ?? '';
+  const body = await res.text();
+
+  if (contentType.toLowerCase().includes('text/html') || /^\s*<(?:!doctype\s+html|html)/i.test(body)) {
+    throw new Error(`${method} ${path} returned HTML instead of JSON (HTTP ${res.status}). Verify the backend version and API routing.`);
+  }
+
+  if (!res.ok) {
+    throw new Error(`${method} ${path} failed (HTTP ${res.status}): ${body || res.statusText}`);
+  }
+
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new Error(`${method} ${path} returned invalid JSON (HTTP ${res.status}, Content-Type: ${contentType || 'unknown'}).`);
+  }
 }
 
 export type PortableWorkflowTemplate = Pick<WorkflowTemplate, 'name' | 'description' | 'repo_ref' | 'definition'>;
@@ -925,8 +945,9 @@ export function compileWorkflowBuilderDocument(document: WorkflowBuilderDocument
   });
 }
 
-export function listOpenAiModels() {
-  return fetchJson<OpenAiModelsResponse>('/api/inference-providers/openai/models');
+export function listInferenceProviderModels(provider: string, endpoint = '') {
+  const query = endpoint.trim() ? `?${new URLSearchParams({ endpoint })}` : '';
+  return fetchJson<ProviderModelsResponse>(`/api/inference-providers/${encodeURIComponent(provider)}/models${query}`);
 }
 
 export type InferenceInputRecord = {
@@ -1376,6 +1397,78 @@ export function patchWorkflowStageUserInput(
     text: string;
     client_id?: string;
   }>;
+}
+
+export type DevelopmentIntegrationTool = {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  example?: Record<string, unknown>;
+  selection?: {
+    result_key: string;
+    id_key: string;
+    label_key: string;
+    detail_key?: string;
+    tool: string;
+    argument: string;
+  };
+};
+
+export type SapSystemDefinition = {
+  id: string;
+  name: string;
+  base_url: string;
+  client: string;
+};
+
+export type SapConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'temporarily_unavailable' | 'expired' | 'failed' | 'unavailable';
+
+export type SapSystem = SapSystemDefinition & { status: SapConnectionStatus };
+
+export type SapSystemRegistry = {
+  systems: SapSystem[];
+  authentication_available: boolean;
+  configuration_available: boolean;
+};
+
+export function getSapSystems() {
+  return fetchJson<SapSystemRegistry>('/api/sap/systems');
+}
+
+export function saveSapSystems(systems: SapSystemDefinition[]) {
+  return fetchJson<Record<string, unknown>>('/api/app-settings', {
+    method: 'PATCH',
+    body: JSON.stringify({ patch: { sap_systems: systems } })
+  });
+}
+
+export function connectSapSystem(id: string) {
+  return fetchJson<{ ok: boolean; status: SapConnectionStatus }>(`/api/sap/systems/${encodeURIComponent(id)}/connect`, { method: 'POST' });
+}
+
+export function disconnectSapSystem(id: string) {
+  return fetchJson<{ ok: boolean; status: SapConnectionStatus }>(`/api/sap/systems/${encodeURIComponent(id)}/disconnect`, { method: 'POST' });
+}
+
+export type DevelopmentIntegrationDescriptor = {
+  id: string;
+  label: string;
+  description: string;
+  access_configured?: boolean;
+  config: Record<string, unknown>;
+  default_config: Record<string, unknown>;
+  tools: DevelopmentIntegrationTool[];
+};
+
+export function getDevelopmentIntegrations(runId: string) {
+  return fetchJson<{ integrations: DevelopmentIntegrationDescriptor[] }>(`/api/workflow-runs/${encodeURIComponent(runId)}/integrations`);
+}
+
+export function executeDevelopmentTool(runId: string, integration: string, tool: string, args: Record<string, unknown>) {
+  return fetchJson<Record<string, unknown>>(`/api/workflow-runs/${encodeURIComponent(runId)}/integrations/${encodeURIComponent(integration)}/tools`, {
+    method: 'POST',
+    body: JSON.stringify({ tool, arguments: args }),
+  });
 }
 
 export function patchWorkflowGlobalState(runId: string, payload: Record<string, unknown>) {
@@ -2027,6 +2120,50 @@ export type ReviewCumulativeDiffResponse = {
   to_ref: string;
 };
 
+export type WorkflowArchive = {
+  version: number;
+  run_id: string;
+  supervisor_run_id: string;
+  work_unit_id: string;
+  kind: string;
+  archived_at: string;
+  archived_reason: string;
+  root_repo_path: string;
+  baseline: { base_commit: string; base_ref: string; remote_name?: string | null; baseline_commit: string; baseline_tree: string; initial_patch_base64: string };
+  final_state: {
+    final_tree: string; index_tree: string; original_status: string; final_patch_base64: string; index_patch_base64: string;
+    replay_attempt_ids?: string[] | null;
+    residual_patch_base64?: string | null;
+    unrecorded_attempts?: number;
+    summary: { files: number; additions: number; deletions: number; binary_files: number; entries: { path: string; additions: number | null; deletions: number | null }[] };
+    usage: { input_tokens: number; output_tokens: number; input_tokens_estimated: boolean; output_tokens_estimated: boolean; input_tokens_incomplete: boolean; output_tokens_incomplete: boolean; invocations: number };
+  };
+};
+
+export function getWorkflowArchive(runId: string) {
+  return fetchJson<WorkflowArchive>(`/api/workflow-runs/${encodeURIComponent(runId)}/archive`);
+}
+
+export type WorkflowArchiveReconstruction = {
+  ok: boolean;
+  supervisor_run_id: string;
+  workflow_run_id: string;
+  work_unit_id: string;
+  workspace_path: string;
+  pool_kind: 'manual';
+  title: string;
+  source_workflow_run_id: string;
+  checkpoint: string;
+};
+
+export function reconstructWorkflowArchive(runId: string, attemptId?: string, direct = false) {
+  const params = new URLSearchParams();
+  if (attemptId) params.set('attempt_id', attemptId);
+  if (direct) params.set('direct', 'true');
+  const query = params.toString();
+  return fetchJson<WorkflowArchiveReconstruction>(`/api/workflow-runs/${encodeURIComponent(runId)}/archive/reconstruct${query ? `?${query}` : ''}`, { method: 'POST' });
+}
+
 export function getWorkflowCumulativeDiff(runId: string) {
   return fetchJson<ReviewCumulativeDiffResponse>(`/api/workflow-runs/${encodeURIComponent(runId)}/review/cumulative-diff`);
 }
@@ -2138,20 +2275,23 @@ export type SapExportScanResponse = {
   count: number;
 };
 
-export function sapSearchObjects(packageName: string, includeSubpackages: boolean) {
-  return fetchJson<SapSearchResponse>('/api/sap/search', {
+export function sapSearchObjects(runId: string, packageName: string, includeSubpackages: boolean) {
+  return fetchJson<SapSearchResponse>(`/api/workflow-runs/${encodeURIComponent(runId)}/integrations/sap/tools`, {
     method: 'POST',
     body: JSON.stringify({
-      package_name: packageName,
-      include_subpackages: includeSubpackages
+      tool: 'list_objects',
+      arguments: {
+        package: packageName,
+        recursive: includeSubpackages
+      }
     })
   });
 }
 
-export function sapScanExportCandidates(repoRef: string) {
-  return fetchJson<SapExportScanResponse>('/api/sap/export-scan', {
+export function sapScanExportCandidates(runId: string) {
+  return fetchJson<SapExportScanResponse>(`/api/workflow-runs/${encodeURIComponent(runId)}/sap/export-scan`, {
     method: 'POST',
-    body: JSON.stringify({ repo_ref: repoRef })
+    body: JSON.stringify({})
   });
 }
 

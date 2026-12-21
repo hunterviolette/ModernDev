@@ -104,9 +104,9 @@ export function SupervisorImpactPanel({ supervisorId, navigate }: { supervisorId
   useEffect(() => {
     let active = true;
     setCumulative({});
-    setDiffLoading(Boolean(data?.workflows.some(workflow => workflow.pool_type === 'feature' || workflow.pool_type === 'manual')));
+    setDiffLoading(Boolean(data?.workflows.some(workflow => workflow.archived_at || workflow.pool_type === 'feature' || workflow.pool_type === 'manual')));
     if (!data) return () => { active = false; };
-    const runIds = data.workflows.filter(workflow => workflow.pool_type === 'feature' || workflow.pool_type === 'manual').map(workflow => workflow.run_id);
+    const runIds = data.workflows.filter(workflow => workflow.archived_at || workflow.pool_type === 'feature' || workflow.pool_type === 'manual').map(workflow => workflow.run_id);
     void Promise.all(runIds.map(async runId => {
       try {
         const result = await getWorkflowCumulativeDiff(runId);
@@ -168,7 +168,7 @@ export function SupervisorImpactPanel({ supervisorId, navigate }: { supervisorId
     <SimpleGrid cols={{ base: 2, md: 4 }}>
       <TextInput label="From" type="date" value={from} onChange={event => setFrom(event.currentTarget.value)} />
       <TextInput label="To" type="date" value={to} onChange={event => setTo(event.currentTarget.value)} />
-      <Select label="Workflow status" value={status} onChange={value => setStatus(value ?? 'all')} data={[{ value: 'all', label: 'All statuses' }, { value: 'running', label: 'Running' }, { value: 'completed', label: 'Completed' }, { value: 'failed', label: 'Failed' }, { value: 'queued', label: 'Queued' }, { value: 'paused', label: 'Paused' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'waiting', label: 'Waiting' }]} />
+      <Select label="Workflow status" value={status} onChange={value => setStatus(value ?? 'all')} data={[{ value: 'all', label: 'All statuses' }, { value: 'running', label: 'Running' }, { value: 'completed', label: 'Completed' }, { value: 'failed', label: 'Failed' }, { value: 'queued', label: 'Queued' }, { value: 'paused', label: 'Paused' }, { value: 'cancelled', label: 'Cancelled' }, { value: 'archived', label: 'Archived' }, { value: 'waiting', label: 'Waiting' }]} />
       <Select label="Visibility" value={visibility} onChange={value => setVisibility(value ?? 'all')} data={[{ value: 'all', label: 'Current + archived' }, { value: 'current', label: 'Current only' }, { value: 'archived', label: 'Archived only' }]} />
     </SimpleGrid>
     {error && <Alert color="red">{error}</Alert>}

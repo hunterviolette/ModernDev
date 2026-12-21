@@ -48,7 +48,7 @@ impl Stage for CompileStage {
         context: StagePrepareContext<'_>,
         local_state: Value,
     ) -> Result<Value> {
-        prepare_compile_state(context.step, local_state)
+        prepare_compile_state(context.step, local_state, crate::development::hooks::validation_enabled(context.global_state))
     }
 
     fn build_execution_plan(
@@ -87,6 +87,7 @@ fn build_compile_execution_plan() -> Vec<StageExecutionNode> {
 fn prepare_compile_state(
     step: &WorkflowStepDefinition,
     local_state: Value,
+    development_validation_enabled: bool,
 ) -> Result<Value> {
     let mut state = ensure_object(local_state);
     let is_automatic = state
@@ -136,7 +137,7 @@ fn prepare_compile_state(
     if !exec_obj.contains_key("on_success") {
         exec_obj.insert(
             "on_success".to_string(),
-            if is_automatic && !has_compile_commands {
+            if is_automatic && !has_compile_commands && !development_validation_enabled {
                 json!({
                     "status": "paused",
                     "transition": "stay",

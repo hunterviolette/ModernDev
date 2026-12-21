@@ -533,7 +533,9 @@ export function WorkflowBuilderEditor({ initialDefinition, builderGlobals, loadR
           label={field.label}
           description={field.description}
           placeholder={field.ui?.placeholder}
-          value={String(typeof value === 'number' ? value : Number(value ?? 0) || 0)}
+          type="number"
+          step={1}
+          value={String(value ?? field.default ?? '')}
           onChange={(event) => updateStepField(selectedStep.id, field.key, Number(event.currentTarget.value || '0'))}
         />
       );
@@ -911,7 +913,7 @@ export function WorkflowBuilderEditor({ initialDefinition, builderGlobals, loadR
                         {group.label}
                       </Text>
                       {group.fields
-                        .filter((field) => field.bind_to !== 'prompt.user_input' && field.bind_to !== 'execution_logic.automation.empty_user_input_default')
+                        .filter((field) => field.bind_to !== 'prompt.user_input')
                         .filter((field) => workflowBuilderFieldVisible(field, selectedStep.fields))
                         .map((field) => renderField(field, selectedStep.fields[field.key]))}
                     </Stack>

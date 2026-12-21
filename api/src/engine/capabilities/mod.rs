@@ -13,7 +13,6 @@ pub mod inference;
 pub mod operator_checkpoint;
 pub mod qa_environment;
 pub mod planner;
-pub mod sap;
 
 pub fn capability_enabled(
     global_state: &serde_json::Value,

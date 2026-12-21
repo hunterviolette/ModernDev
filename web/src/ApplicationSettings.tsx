@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, Button, Code, Divider, Group, Loader, Paper, Stack, Text, TextInput, Title, Radio, Badge } from '@mantine/core';
 
+import { SapSystemSettings } from './Capabilities/SapSystemSettings';
+
 type EnvironmentFileStatus = {
   path: string;
   effective_path: string;
@@ -208,6 +210,8 @@ export function ApplicationSettings() {
     <Paper className="mdev-application-settings" withBorder radius="md" p="lg">
       <Stack gap="lg" style={{ minWidth: 0 }}>
         <Title order={3}>Application Settings</Title>
+        <SapSystemSettings />
+        <Divider />
         {loading ? <Loader size="sm" /> : (
           <>
             <Stack gap="sm" style={{ minWidth: 0 }}>

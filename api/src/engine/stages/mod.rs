@@ -4,9 +4,6 @@ mod design_stage;
 mod review_stage;
 mod merge_patches_stage;
 mod qa_stage;
-mod sap_export_stage;
-mod sap_import_stage;
-mod sap_syntax_stage;
 mod stage_utility;
 
 use std::{future::Future, pin::Pin, time::Instant};
@@ -73,21 +70,10 @@ pub(crate) fn registered_stage_descriptors() -> Vec<WorkflowStageDescriptor> {
             let stage = registration.implementation;
             let mut descriptor = stage.descriptor();
             if stage.capabilities().contains("inference") {
-                if let Some(default) = stage.inference_default_user_input() {
-                    if let Some(config) = descriptor.definition_template.config.as_object_mut() {
-                        config.insert("inference_default_user_input".to_string(), json!(default));
-                    }
-                    for group in &mut descriptor.editable_fields {
-                        for field in &mut group.fields {
-                            if field.bind_to == "execution_logic.automation.empty_user_input_default" {
-                                field.default = json!(default);
-                                field.label = "Default user input".to_string();
-                                field.description = "Initial user input for workflows created from this template.".to_string();
-                                field.ui.placeholder = String::new();
-                            }
-                        }
-                    }
-                }
+                super::capabilities::inference::stage_support::register_stage_fields(
+                    &mut descriptor,
+                    stage.inference_default_user_input(),
+                );
             }
             descriptor
         })
@@ -147,6 +133,10 @@ pub trait Stage: Send + Sync {
         transition: StageTransition,
     ) -> StageTransition {
         transition
+    }
+
+    fn capability_branch_patch(&self, _capability: &str, _mode: &str, _results: &[Value]) -> Option<Value> {
+        None
     }
 
     fn lifecycle_hook(&self) -> Box<dyn StageLifecycleHook> {
@@ -567,6 +557,11 @@ pub async fn execute_stage(
         Value::Object(map) => Value::Object(map),
         _ => json!({}),
     };
+    super::capabilities::inference::stage_support::apply_run_inference_settings(
+        step,
+        &mut local_state,
+        &Value::Object(root.clone()),
+    );
     let local_state_obj = local_state
         .as_object_mut()
         .ok_or_else(|| anyhow!("stage local state must be object"))?;
@@ -899,16 +894,7 @@ fn build_branch_patch(step: &WorkflowStepDefinition, branch: &Value, capability_
         ("review", "review_validation", "review_failure_to_code_prompt") => {
             Some(review_stage::build_review_failure_patch(capability_results))
         }
-        ("sap_syntax", "sap/export", "sap_syntax_success_state") => {
-            Some(sap_syntax_stage::build_sap_syntax_success_patch(capability_results))
-        }
-        ("sap_syntax", "sap/export", "sap_syntax_error_to_code_prompt") => {
-            Some(sap_syntax_stage::build_sap_syntax_error_patch(capability_results))
-        }
-        ("sap_export", "sap/export", "sap_execution_state") => {
-            Some(sap_export_stage::build_sap_execution_patch(capability_results))
-        }
-        _ => None,
+        _ => stage_for_step(step).capability_branch_patch(capability, mode, capability_results),
     }
 }
 

@@ -87,7 +87,7 @@ pub async fn execute(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(ctx.repo_ref);
 
-    let result = execute_compile_commands(
+    let mut result = execute_compile_commands(
         &ctx.state.process_registry,
         PathBuf::from(repo_ref),
         sequence,
@@ -100,6 +100,26 @@ pub async fn execute(
         },
     )
     .await?;
+
+    let validation = crate::development::hooks::validate(ctx).await;
+    if !validation.is_empty() {
+        let no_commands = result.get("no_commands_configured").and_then(Value::as_bool).unwrap_or(false);
+        let local_ok = no_commands || result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let integrations_ok = validation.iter().all(|(_, result)| result.ok);
+        let mut rows = result.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut provider_results = Vec::new();
+        for (provider, outcome) in validation {
+            let summary = outcome.payload.get("summary").and_then(Value::as_str).unwrap_or("Development validation completed");
+            rows.push(json!({"command": format!("{} development validation", provider), "label": format!("{} validation", provider), "status": if outcome.ok { 0 } else { 1 }, "execution_status": if outcome.ok { "completed" } else { "failed" }, "stdout": if outcome.ok { summary.to_owned() } else { String::new() }, "stderr": if outcome.ok { String::new() } else { crate::development::hooks::validation_errors(&outcome.payload) }}));
+            provider_results.push(json!({"integration": provider, "ok": outcome.ok, "result": outcome.payload}));
+        }
+        result["ok"] = json!(local_ok && integrations_ok);
+        result["results"] = json!(rows);
+        result["development_validation"] = json!(provider_results);
+        result["no_commands_configured"] = json!(false);
+        result["skipped"] = json!(false);
+        result["message"] = json!(if local_ok && integrations_ok { "Compilation and development validation completed" } else { "Compilation or development validation failed" });
+    }
 
     let ok = result
         .get("ok")

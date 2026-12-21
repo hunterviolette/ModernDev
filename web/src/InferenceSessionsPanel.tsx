@@ -3,7 +3,7 @@ import { Alert, Badge, Button, Card, Group, ScrollArea, Select, SimpleGrid, Stac
 import {
   archiveInferenceSession,
   listInferenceSessions,
-  listOpenAiModels,
+  listInferenceProviderModels,
   type InferenceConfigPanel,
   type InferenceConfigPanelSession,
   type RepositoryInferenceSession,
@@ -279,11 +279,12 @@ export function InferenceSessionsPanel(props: InferenceSessionsPanelProps) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [repositorySessions, setRepositorySessions] = useState<RepositoryInferenceSession[]>([]);
   const [repositoryActionBusy, setRepositoryActionBusy] = useState<string | null>(null);
-  const [openAiModels, setOpenAiModels] = useState<string[]>([]);
-  const [openAiModelsLoading, setOpenAiModelsLoading] = useState(false);
-
-  const openAiModelOptions = openAiModels.map((model) => ({ value: model, label: model }));
-  const usesOpenAi = panel.sessions.some((session) => session.source_mode === 'new' && session.transport === 'api' && session.provider === 'openai');
+  const [providerModels, setProviderModels] = useState<Record<string, string[]>>({});
+  const [providerModelsLoading, setProviderModelsLoading] = useState<Record<string, boolean>>({});
+  const providerConfigs = Array.from(new Set(panel.sessions
+    .filter((session) => session.source_mode === 'new' && session.transport === 'api')
+    .map((session) => JSON.stringify([session.provider || 'openai', session.endpoint || '']))));
+  const providerConfigsKey = providerConfigs.join('|');
   const newSessions = panel.sessions.filter((session) => session.source_mode === 'new' && !session.repository_session_id);
   const existingSessions = panel.sessions.filter((session) => session.source_mode === 'existing' || Boolean(session.repository_session_id));
   const hasIncompleteExistingBinding = existingSessions.some((session) => !session.repository_session_id?.trim());
@@ -297,31 +298,25 @@ export function InferenceSessionsPanel(props: InferenceSessionsPanelProps) {
   }, [opened, structuralStagesLoading]);
 
   useEffect(() => {
-    if (!opened || !usesOpenAi) {
-      setOpenAiModels([]);
-      return;
-    }
-
+    if (!opened) return;
     let cancelled = false;
-    setOpenAiModelsLoading(true);
-    void listOpenAiModels()
-      .then((response) => {
-        if (cancelled) return;
-        setOpenAiModels(response.models);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setOpenAiModels([]);
-        setLoadError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setOpenAiModelsLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [opened, usesOpenAi]);
+    const configs = providerConfigsKey ? providerConfigsKey.split('|') : [];
+    setProviderModelsLoading(Object.fromEntries(configs.map((key) => [key, true])));
+    for (const key of configs) {
+      const [provider, endpoint] = JSON.parse(key) as [string, string];
+      void listInferenceProviderModels(provider, endpoint)
+        .then((response) => {
+          if (!cancelled) setProviderModels((current) => ({ ...current, [key]: response.models }));
+        })
+        .catch(() => {
+          if (!cancelled) setProviderModels((current) => ({ ...current, [key]: [] }));
+        })
+        .finally(() => {
+          if (!cancelled) setProviderModelsLoading((current) => ({ ...current, [key]: false }));
+        });
+    }
+    return () => { cancelled = true; };
+  }, [opened, providerConfigsKey]);
 
   useEffect(() => {
     if (!opened || !repoRef?.trim()) {
@@ -701,40 +696,54 @@ export function InferenceSessionsPanel(props: InferenceSessionsPanelProps) {
                               const provider = value || 'openai';
                               updateSession(session.name, {
                                 provider,
-                                model: provider === 'openai' ? null : session.model,
+                                model: null,
                                 endpoint: provider === 'openai' ? null : session.endpoint,
+                                provider_options: provider === 'truefoundry' ? { api: 'chat_completions' } : {},
                               });
                             }}
                             data={[
                               { value: 'openai', label: 'OpenAI' },
                               { value: 'anthropic', label: 'Anthropic' },
+                              { value: 'truefoundry', label: 'TrueFoundry' },
                             ]}
                             allowDeselect={false}
                           />
-                          {session.provider === 'openai' ? (
+                          {session.provider === 'truefoundry' ? (
                             <Select
-                              label="Model"
-                              value={session.model ?? null}
-                              onChange={(value) => updateSession(session.name, { model: value })}
-                              data={openAiModelOptions}
-                              searchable
-                              disabled={openAiModelsLoading}
-                              nothingFoundMessage={openAiModelsLoading ? 'Loading models' : 'No models found'}
+                              label="API"
+                              value={typeof session.provider_options?.api === 'string' ? session.provider_options.api : 'chat_completions'}
+                              onChange={(value) => updateSession(session.name, {
+                                provider_options: {
+                                  ...session.provider_options,
+                                  api: value || 'chat_completions',
+                                },
+                              })}
+                              data={[
+                                { value: 'chat_completions', label: 'Chat Completions' },
+                                { value: 'responses', label: 'Responses' },
+                              ]}
                               allowDeselect={false}
                             />
-                          ) : (
-                            <TextInput
-                              label="Model"
-                              value={session.model ?? ''}
-                              onChange={(event) => updateSession(session.name, { model: event.currentTarget.value })}
-                            />
-                          )}
+                          ) : null}
+                          <Select
+                            label="Model"
+                            value={session.model ?? null}
+                            onChange={(value) => updateSession(session.name, { model: value })}
+                            data={Array.from(new Set([
+                              ...(providerModels[JSON.stringify([session.provider || 'openai', session.endpoint || ''])] || []),
+                              ...(session.model ? [session.model] : []),
+                            ])).map((model) => ({ value: model, label: model }))}
+                            searchable
+                            disabled={providerModelsLoading[JSON.stringify([session.provider || 'openai', session.endpoint || ''])] === true}
+                            nothingFoundMessage="No models found"
+                            allowDeselect={false}
+                          />
                           {session.provider !== 'openai' ? (
                             <TextInput
                               label="Endpoint"
                               value={session.endpoint ?? ''}
                               onChange={(event) => updateSession(session.name, { endpoint: event.currentTarget.value })}
-                              placeholder="http://127.0.0.1:11434"
+                              placeholder={session.provider === 'truefoundry' ? 'https://gateway.truefoundry.ai' : 'Provider API base URL'}
                             />
                           ) : null}
                         </SimpleGrid>

@@ -174,6 +174,7 @@ pub(crate) enum WorkflowRuntimeCommand {
         reason: String,
     },
     Archive,
+    RetireIdle { reply: tokio::sync::oneshot::Sender<bool> },
 }
 
 #[derive(Clone, Default)]
@@ -182,7 +183,7 @@ pub struct WorkflowCoordinator {
 }
 
 struct WorkflowGuard {
-    command_lock: Mutex<()>,
+    command_lock: Arc<Mutex<()>>,
     runtime: Mutex<WorkflowRuntimeState>,
     completed_commands: Mutex<HashMap<Uuid, WorkflowCommandResult>>,
 }
@@ -198,7 +199,7 @@ struct WorkflowRuntimeState {
 impl Default for WorkflowGuard {
     fn default() -> Self {
         Self {
-            command_lock: Mutex::new(()),
+            command_lock: Arc::new(Mutex::new(())),
             runtime: Mutex::new(WorkflowRuntimeState::default()),
             completed_commands: Mutex::new(HashMap::new()),
         }
@@ -362,6 +363,40 @@ impl WorkflowCoordinator {
         Ok(active_run_ids)
     }
 
+    pub async fn lock_idle_for_archive(&self, state: &AppState, run_id: Uuid) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.guard_for(run_id);
+        let command_lock = guard.command_lock.clone().lock_owned().await;
+        let runtime = guard.runtime.lock().await;
+        let run = engine::load_run(state, run_id).await?;
+        if matches!(run.status, RunStatus::Running | RunStatus::Queued)
+            || !matches!(runtime.execution_state.state(), WorkflowRuntimeExecutionState::Idle) {
+            return Err(anyhow!("workflow must be idle before archiving"));
+        }
+        let sender = runtime.command_tx.clone();
+        let alive = runtime.execution_task.as_ref().is_some_and(|task| !task.is_finished());
+        drop(runtime);
+        if alive {
+            let sender = sender.ok_or_else(|| anyhow!("workflow runtime command channel is unavailable"))?;
+            let (reply, response) = tokio::sync::oneshot::channel();
+            if sender.send(WorkflowRuntimeCommand::RetireIdle { reply }).await.is_ok() && matches!(response.await, Ok(false)) {
+                return Err(anyhow!("workflow became active; stop it before archiving"));
+            }
+        }
+        let mut runtime = guard.runtime.lock().await;
+        let task = runtime.execution_task.take();
+        runtime.command_tx = None;
+        runtime.cancellation = None;
+        drop(runtime);
+        if let Some(task) = task {
+            tokio::task::spawn_blocking(move || task.join().map_err(|_| anyhow!("workflow runtime panicked"))).await??;
+        }
+        let run = engine::load_run(state, run_id).await?;
+        if matches!(run.status, RunStatus::Running | RunStatus::Queued) {
+            return Err(anyhow!("workflow must be idle before archiving"));
+        }
+        Ok(command_lock)
+    }
+
     pub async fn execute(
         &self,
         state: &AppState,
@@ -381,6 +416,9 @@ impl WorkflowCoordinator {
         }
 
         let run = engine::load_run(state, envelope.workflow_run_id).await?;
+        if run.status == RunStatus::Archived {
+            return Err(anyhow!("archived workflows are read-only"));
+        }
         let outcome = match &envelope.command {
             WorkflowCommand::Start { mode, step_id } => {
                 let blocked_on_operator_checkpoint = run

@@ -244,6 +244,19 @@ fn timeout_ms(cfg: &BrowserConfig) -> u64 {
     cfg.response_timeout_ms.max(1_000)
 }
 
+static BROWSER_RUNTIME_SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn begin_browser_runtime_shutdown() {
+    BROWSER_RUNTIME_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn ensure_browser_runtime_active() -> Result<()> {
+    if BROWSER_RUNTIME_SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(anyhow!("Browser runtime is shutting down"));
+    }
+    Ok(())
+}
+
 struct BridgeProcessState {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -282,7 +295,9 @@ impl BridgeClient {
     }
 
     fn ensure_started(&self) -> Result<()> {
+        ensure_browser_runtime_active()?;
         let mut state = self.state.lock().map_err(|_| anyhow!("Browser bridge state mutex poisoned"))?;
+        ensure_browser_runtime_active()?;
         if state.child.is_some() {
             debug!("browser bridge already running");
             return Ok(());
@@ -290,6 +305,7 @@ impl BridgeClient {
 
         let bridge_root = resolve_bridge_dir("");
         ensure_bridge_built(&bridge_root)?;
+        ensure_browser_runtime_active()?;
         let (program, args) = bridge_entrypoint(&bridge_root)?;
         info!(bridge_root = %bridge_root.display(), program = %program, args = ?args, "starting browser bridge process");
 
@@ -335,12 +351,12 @@ impl BridgeClient {
                         let response = match serde_json::from_str::<Value>(trimmed) {
                             Ok(response) => response,
                             Err(err) => {
-                                error!(error = %err, response = %trimmed, "browser bridge returned malformed response");
+                                error!(error = %err, "browser bridge returned malformed response");
                                 continue;
                             }
                         };
                         let Some(request_id) = response.get("id").and_then(Value::as_str).map(str::to_string) else {
-                            error!(response = %trimmed, "browser bridge response missing request id");
+                            error!("browser bridge response missing request id");
                             continue;
                         };
                         let waiter = pending.lock().ok().and_then(|mut pending| pending.remove(&request_id));
@@ -482,7 +498,37 @@ impl BridgeClient {
             return Err(anyhow!("workflow execution was cancelled"));
         }
 
-        debug!(request_id = %request_id, session_id = %session_id, cmd = %cmd, response = %response, "received response from browser bridge");
+        if cmd == "get_cookies" {
+            debug!(request_id = %request_id, cmd = %cmd, "received browser authentication response");
+            if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+                let message = error.to_string().to_ascii_lowercase();
+                let reason = if message.contains("unknown session") || message.contains("unknown session_id") {
+                    "unknown_session"
+                } else if message.contains("context") && message.contains("closed") {
+                    "browser_context_closed"
+                } else if message.contains("page") && message.contains("closed") {
+                    "browser_page_closed"
+                } else if message.contains("browser") && message.contains("closed") {
+                    "browser_closed"
+                } else if message.contains("target closed") {
+                    "browser_target_closed"
+                } else if message.contains("disconnected") {
+                    "browser_disconnected"
+                } else if message.contains("timeout") || message.contains("timed out") {
+                    "cookie_request_timeout"
+                } else if message.contains("invalid url") {
+                    "invalid_cookie_url"
+                } else if message.contains("protocol error") {
+                    "playwright_protocol_error"
+                } else {
+                    "unclassified_bridge_error"
+                };
+                warn!(request_id = %request_id, session_id = %session_id, reason, "browser authentication request failed");
+                return Err(anyhow!("Browser authentication request failed ({})", reason));
+            }
+        } else {
+            debug!(request_id = %request_id, session_id = %session_id, cmd = %cmd, response = %response, "received response from browser bridge");
+        }
         if let Some(err) = response.get("error").and_then(Value::as_str) {
             error!(request_id = %request_id, session_id = %session_id, cmd = %cmd, error = %err, "browser bridge returned error response");
             return Err(anyhow!(err.to_string()));
@@ -516,10 +562,11 @@ impl BridgeClient {
 }
 
 pub fn shutdown_browser_bridge() {
+    begin_browser_runtime_shutdown();
     bridge_client().shutdown();
 }
 
-fn launch_edge(cfg: &BrowserConfig) -> Result<Child> {
+fn launch_browser(cfg: &BrowserConfig) -> Result<Child> {
     let executable = resolve_browser_executable(cfg)?;
 
     let cdp_url = if cfg.cdp_url.trim().is_empty() {
@@ -601,21 +648,23 @@ fn normalize_browser_url_for_launch(url: &str) -> String {
 }
 
 pub fn launch_and_attach(cfg: &mut BrowserConfig) -> Result<String> {
+    ensure_browser_runtime_active()?;
     let resolved_bridge_dir = resolve_bridge_dir("");
     info!(cdp_url = %cfg.cdp_url, bridge_dir = %resolved_bridge_dir.display(), target_url = %cfg.target_url, page_url_contains = %cfg.page_url_contains, auto_launch_edge = cfg.auto_launch_edge, "launch_and_attach starting");
     if !cdp_reachable(&cfg.cdp_url) {
         warn!(cdp_url = %cfg.cdp_url, "cdp endpoint not reachable before attach");
         if cfg.auto_launch_edge {
-            info!(cdp_url = %cfg.cdp_url, "attempting to launch edge with remote debugging");
-            let child = launch_edge(cfg)?;
-            if let Ok(mut browsers) = bridge_client().launched_browsers.lock() {
-                browsers.push(child);
-            }
+            info!(cdp_url = %cfg.cdp_url, "attempting to launch configured browser with remote debugging");
+            let mut browsers = bridge_client().launched_browsers.lock().map_err(|_| anyhow!("Browser process registry unavailable"))?;
+            ensure_browser_runtime_active()?;
+            let child = launch_browser(cfg)?;
+            browsers.push(child);
         }
     }
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
+        ensure_browser_runtime_active()?;
         if cdp_reachable(&cfg.cdp_url) {
             info!(cdp_url = %cfg.cdp_url, "cdp endpoint became reachable");
             break;
@@ -629,6 +678,7 @@ pub fn launch_and_attach(cfg: &mut BrowserConfig) -> Result<String> {
 
     let mut last_err: Option<anyhow::Error> = None;
     for attempt_index in 0..20 {
+        ensure_browser_runtime_active()?;
         let attempt = (|| -> Result<String> {
             debug!(attempt = attempt_index + 1, cdp_url = %cfg.cdp_url, "attempting browser bridge connect_over_cdp");
             let client = bridge_client();
@@ -776,103 +826,53 @@ pub fn upload_file(cfg: &mut BrowserConfig, file_path: &std::path::Path) -> Resu
 }
 
 pub fn get_session_cookies(cfg: &mut BrowserConfig, urls: &[String]) -> Result<String> {
+    if urls.is_empty() {
+        return Err(anyhow!("Browser cookie retrieval requires at least one target URL"));
+    }
+
+    let session_id = cfg.session_id.clone().ok_or_else(|| anyhow!("Browser session missing before cookie retrieval"))?;
     let client = bridge_client();
     client.ensure_started()?;
-
-    if cfg.session_id.is_none() {
-        let session_id = launch_and_attach(cfg)?;
-        cfg.session_id = Some(session_id);
-    }
-
-    let session_id = cfg.session_id.clone().ok_or_else(|| anyhow!("Browser session missing after connect"))?;
     let session_lock = client.session_lock(&session_id)?;
     let _session_guard = session_lock.lock().map_err(|_| anyhow!("Browser session mutex poisoned"))?;
-    let started = Instant::now();
-    let timeout = Duration::from_millis(timeout_ms(cfg).max(5_000));
-    let poll = Duration::from_millis(1_000);
-    let url_list = urls.join(", ");
-    let mut attempt: u32 = 0;
-    let mut last_header: Option<String> = None;
 
-    loop {
-        attempt += 1;
+    let mut payload = bridge_cmd("get_cookies");
+    payload["session_id"] = Value::String(session_id.clone());
+    payload["urls"] = serde_json::to_value(urls)?;
+    payload["timeout_ms"] = Value::Number(timeout_ms(cfg).into());
 
-        let mut payload = bridge_cmd("get_cookies");
-        payload["session_id"] = Value::String(session_id.clone());
-        payload["urls"] = serde_json::to_value(urls)?;
-        let value = client.send_json(payload)?;
-        let data = value.get("data").cloned().unwrap_or(value);
-
-        let cookie_header = data
-            .get("cookie_header")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                data.get("cookies")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|c| {
-                                let name = c.get("name").and_then(|v| v.as_str())?;
-                                let value = c.get("value").and_then(|v| v.as_str())?;
-                                Some(format!("{}={}", name, value))
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    })
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_default();
-
-        let cookie_name_list = data
-            .get("cookie_names")
-            .and_then(|v| v.as_array())
-            .map(|names| {
-                names
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .or_else(|| {
-                data.get("cookies")
-                    .and_then(|v| v.as_array())
-                    .map(|cookies| {
-                        cookies
-                            .iter()
-                            .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                            .collect::<Vec<_>>()
-                    })
-            })
-            .unwrap_or_default();
-
-        let cookie_names = cookie_name_list.join(",");
-        let has_mysapsso2 = cookie_name_list.iter().any(|name| name.eq_ignore_ascii_case("MYSAPSSO2"));
-        let has_session = cookie_name_list.iter().any(|name| name.to_ascii_uppercase().starts_with("SAP_SESSIONID_"));
-        let has_usercontext = cookie_name_list.iter().any(|name| name.eq_ignore_ascii_case("sap-usercontext"));
-        let has_required_cookies = has_mysapsso2 && has_session && has_usercontext;
-
-        eprintln!(
-            "[sap_adt] cookie harvest attempt={} session_id={} urls=[{}] cookie_names=[{}] cookie_header={}",
-            attempt,
-            session_id,
-            url_list,
-            cookie_names,
-            cookie_header
-        );
-
-        if has_required_cookies && !cookie_header.trim().is_empty() {
-            return Ok(cookie_header);
-        }
-
-        last_header = Some(cookie_header);
-
-        if started.elapsed() >= timeout {
-            return Ok(last_header.unwrap_or_default());
-        }
-
-        std::thread::sleep(poll);
+    let value = client.send_json(payload)?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        warn!(session_id = %session_id, "browser bridge rejected cookie retrieval");
+        return Err(anyhow!("Browser cookie retrieval failed"));
     }
+    let data = value.get("data").cloned().unwrap_or(value);
+
+    let cookie_header = data
+        .get("cookie_header")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            data.get("cookies")
+                .and_then(Value::as_array)
+                .map(|cookies| {
+                    cookies.iter().filter_map(|cookie| {
+                        let name = cookie.get("name").and_then(Value::as_str)?;
+                        let value = cookie.get("value").and_then(Value::as_str)?;
+                        Some(format!("{}={}", name, value))
+                    }).collect::<Vec<_>>().join("; ")
+                })
+        })
+        .unwrap_or_default();
+
+    let names = cookie_header.split(';').filter_map(|cookie| cookie.trim().split_once('=').map(|(name, _)| name.trim())).collect::<Vec<_>>();
+    let cookie_count = names.len();
+    let has_sso = names.iter().any(|name| name.eq_ignore_ascii_case("MYSAPSSO2"));
+    let has_session = names.iter().any(|name| name.to_ascii_uppercase().starts_with("SAP_SESSIONID_"));
+    let has_usercontext = names.iter().any(|name| name.eq_ignore_ascii_case("sap-usercontext"));
+    info!(session_id = %session_id, cookie_count, has_sso, has_session, has_usercontext, "SAP cookie retrieval completed");
+    Ok(cookie_header)
 }
 
 pub fn send_chat_and_wait(cfg: &mut BrowserConfig, text: &str) -> Result<InferenceResult> {

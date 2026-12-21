@@ -75,6 +75,7 @@ pub async fn apply_changeset(db: &SqlitePool, request: ChangesetRequest) -> Resu
         bail!("payload_text is required");
     }
 
+    let replay = crate::supervisor::archive::begin_changeset(db, request.run_id.as_deref(), &request.repo_ref).await?;
     let started = Instant::now();
     let result = match apply::execute_changeset_apply(
         PathBuf::from(&request.repo_ref).as_path(),
@@ -120,6 +121,14 @@ pub async fn apply_changeset(db: &SqlitePool, request: ChangesetRequest) -> Resu
         }));
     }
 
+    let (replay_delta, replay_error) = match replay.finish() {
+        Ok(delta) => (delta, None),
+        Err(error) => (None, Some(format!("{:#}", error))),
+    };
+    if let Some(error) = replay_error.as_ref() {
+        result["archive_replay_error"] = json!(error);
+    }
+
     let attempt_id = insert_changeset_attempt_from_result(
         db,
         ChangesetAttemptContext {
@@ -133,8 +142,13 @@ pub async fn apply_changeset(db: &SqlitePool, request: ChangesetRequest) -> Resu
             duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
         },
         &result,
+        replay_delta,
     )
     .await?;
+    drop(replay);
+    if let Some(error) = replay_error {
+        bail!("changeset attempt saved but replay capture failed: {}", error);
+    }
 
     if let Some(obj) = result.as_object_mut() {
         obj.insert("changeset_attempt_id".to_string(), Value::String(attempt_id));

@@ -1067,6 +1067,7 @@ function WorkflowProjectionCard(props: {
   const [historyHydration, setHistoryHydration] = useState<WorkflowCardHistoryHydration | null>(null);
   const [hydratedRunId, setHydratedRunId] = useState<string | null>(null);
   const [archiveIntegratedWorkflows, setArchiveIntegratedWorkflows] = useState(false);
+  const [archiveWarnings, setArchiveWarnings] = useState<string[]>([]);
   const pendingSupervisorActions = usePendingSupervisorActions(props.supervisor.id);
   const pendingAction = pendingSupervisorActions.find((pending) => pendingActionTargetsWorkUnit(pending, unit)) ?? null;
   const openCapabilityHistory = (capability: CapabilityProjection) => {
@@ -1192,11 +1193,15 @@ function WorkflowProjectionCard(props: {
         include_unstaged: action === 'stage_work_unit' && unit.has_unstaged_changes,
       });
     } else if (action === 'apply_integration') {
-      await runSupervisorAction(props.supervisor.id, {
+      setArchiveWarnings([]);
+      const result = await runSupervisorAction(props.supervisor.id, {
         action,
         work_unit_id: unit.id,
         archive_integrated_workflows: archiveIntegratedWorkflows,
       });
+      if (Array.isArray(result.archive_errors)) {
+        setArchiveWarnings(result.archive_errors.map((item: { work_unit_id?: string; error?: string }) => `${item.work_unit_id ?? 'Workflow'}: ${item.error ?? 'archive failed'}`));
+      }
     } else if (action === 'cancel') {
       await runSupervisorAction(props.supervisor.id, { action });
     } else {
@@ -1240,6 +1245,7 @@ function WorkflowProjectionCard(props: {
       }}
     >
       <Stack gap="sm">
+        {archiveWarnings.length > 0 && <Alert color="yellow" title="Integration applied; some workflows could not be archived" withCloseButton onClose={() => setArchiveWarnings([])}>{archiveWarnings.map(warning => <Text key={warning} size="xs">{warning}</Text>)}</Alert>}
         <style>{`
           @keyframes supervisor-workflow-header-flow {
             0% { background-position: 0% 50%; }

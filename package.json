@@ -4,7 +4,6 @@
   "workspaces": [
     "web",
     "bridge",
-    "adt-bridge",
     "launcher"
   ],
   "scripts": {
@@ -12,15 +11,12 @@
     "dev:api": "cd api && cargo run",
     "dev:web": "turbo dev --filter=./web",
     "dev:bridge": "turbo dev --filter=./bridge",
-    "dev:adt-bridge": "turbo dev --filter=./adt-bridge",
     "build": "turbo build && npm run build:api",
     "build:api": "cd api && cargo build",
     "build:web": "turbo build --filter=./web",
     "build:bridge": "turbo build --filter=./bridge",
-    "build:adt-bridge": "turbo build --filter=./adt-bridge",
     "start:web": "npm run preview -w web",
-    "start:bridge": "npm run start -w bridge",
-    "start:adt-bridge": "npm run start -w adt-bridge"
+    "start:bridge": "npm run start -w bridge"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

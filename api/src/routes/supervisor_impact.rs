@@ -76,7 +76,7 @@ pub async fn get_supervisor_impact(
     };
     let status = query.status.as_deref().unwrap_or("all");
     let visibility = query.visibility.as_deref().unwrap_or("all");
-    if !["all", "running", "completed", "failed", "queued", "paused", "cancelled", "waiting"].contains(&status) || !["all", "current", "archived"].contains(&visibility) {
+    if !["all", "running", "completed", "failed", "queued", "paused", "cancelled", "waiting", "archived"].contains(&status) || !["all", "current", "archived"].contains(&visibility) {
         return Err((StatusCode::BAD_REQUEST, "Invalid impact filter".into()));
     }
     let from = query.from.as_deref().filter(|value| !value.is_empty());
@@ -86,7 +86,18 @@ pub async fn get_supervisor_impact(
     }
     let lower = from.map(|value| format!("{}T00:00:00", value));
     let upper = to.map(|value| format!("{}T23:59:59.999999999", value));
-    let rows = sqlx::query("SELECT DISTINCT w.id, w.title, w.status, w.archived_at, w.created_at, w.updated_at, (SELECT u2.kind FROM supervisor_work_units u2 WHERE u2.workflow_run_id = w.id AND u2.supervisor_run_id = ? ORDER BY u2.created_at DESC LIMIT 1) AS pool_type FROM workflow_runs w JOIN supervisor_work_units u ON u.workflow_run_id = w.id WHERE u.supervisor_run_id = ? AND (? = 'all' OR w.status = ?) AND (? = 'all' OR (? = 'current' AND w.archived_at IS NULL) OR (? = 'archived' AND w.archived_at IS NOT NULL)) ORDER BY w.created_at DESC, w.id DESC")
+    let rows = sqlx::query(r#"
+        WITH membership AS (
+            SELECT workflow_run_id AS run_id, kind FROM supervisor_work_units WHERE supervisor_run_id = ?
+            UNION SELECT run_id, kind FROM workflow_git_archives WHERE supervisor_run_id = ? AND archived_at IS NOT NULL
+        )
+        SELECT DISTINCT w.id, w.title, w.status, w.archived_at, w.created_at, w.updated_at,
+            (SELECT kind FROM membership m WHERE m.run_id = w.id LIMIT 1) AS pool_type
+        FROM workflow_runs w WHERE EXISTS (SELECT 1 FROM membership m WHERE m.run_id = w.id)
+            AND (? = 'all' OR w.status = ?)
+            AND (? = 'all' OR (? = 'current' AND w.archived_at IS NULL) OR (? = 'archived' AND w.archived_at IS NOT NULL))
+        ORDER BY w.created_at DESC, w.id DESC
+    "#)
         .bind(&supervisor_id).bind(&supervisor_id).bind(status).bind(status).bind(visibility).bind(visibility).bind(visibility)
         .fetch_all(&state.db).await.map_err(internal)?;
     let mut workflows = Vec::new();
@@ -153,6 +164,18 @@ pub async fn get_supervisor_impact(
         metrics.output_tokens_estimated = inference.get::<i64, _>("output_estimated") != 0;
         metrics.input_tokens_incomplete = inference.get::<i64, _>("input_incomplete") != 0;
         metrics.output_tokens_incomplete = inference.get::<i64, _>("output_incomplete") != 0;
+        if row.get::<Option<String>, _>("archived_at").is_some() && lower.is_none() && upper.is_none() {
+            if let Some(usage) = crate::supervisor::archive::load_usage(&state.db, &run_id).await
+                .map_err(|error| { tracing::error!(%error, "unable to load workflow archive"); (StatusCode::INTERNAL_SERVER_ERROR, "Unable to load workflow archive".to_owned()) })? {
+                    metrics.input_tokens = usage.input_tokens;
+                    metrics.output_tokens = usage.output_tokens;
+                    metrics.total_tokens = usage.input_tokens + usage.output_tokens;
+                    metrics.input_tokens_estimated = usage.input_tokens_estimated;
+                    metrics.output_tokens_estimated = usage.output_tokens_estimated;
+                    metrics.input_tokens_incomplete = usage.input_tokens_incomplete;
+                    metrics.output_tokens_incomplete = usage.output_tokens_incomplete;
+            }
+        }
         let changes = sqlx::query("SELECT COUNT(*) AS attempts, COALESCE(SUM(CASE WHEN status IN ('applied', 'success') THEN 1 ELSE 0 END), 0) AS applied FROM changeset_attempts WHERE run_id = ? AND direction = 'forward' AND (? IS NULL OR created_at >= ?) AND (? IS NULL OR created_at <= ?)")
             .bind(&run_id).bind(&lower).bind(&lower).bind(&upper).bind(&upper)
             .fetch_one(&state.db).await.map_err(internal)?;

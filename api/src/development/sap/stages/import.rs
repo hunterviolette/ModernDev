@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::models::WorkflowStepDefinition;
 
-use super::{
+use crate::engine::stages::{
     configured_execution_plan,
     Stage,
     StageCapabilities,
@@ -16,7 +16,7 @@ pub struct SapImportStage;
 pub static STAGE: SapImportStage = SapImportStage;
 
 inventory::submit! {
-    super::StageRegistration::new(&STAGE)
+    crate::engine::stages::StageRegistration::new(&STAGE)
 }
 
 impl Stage for SapImportStage {
@@ -25,7 +25,7 @@ impl Stage for SapImportStage {
     }
 
     fn descriptor(&self) -> crate::models::WorkflowStageDescriptor {
-        crate::routes::sap_import_descriptor()
+        super::descriptors::import_descriptor()
     }
 
     fn capabilities(&self) -> StageCapabilities {

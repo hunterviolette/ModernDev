@@ -144,6 +144,7 @@ fn prepare_design_state(
         },
         InferenceStageHooks {
             empty_user_input_default,
+            ..Default::default()
         },
     )?;
 

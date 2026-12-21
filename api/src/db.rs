@@ -448,6 +448,48 @@ pub async fn migrate(db: &SqlitePool) -> anyhow::Result<()> {
     .execute(db)
     .await?;
 
+    sqlx::query(r#"
+        CREATE TABLE IF NOT EXISTS workflow_git_archives (
+            run_id TEXT PRIMARY KEY,
+            supervisor_run_id TEXT NOT NULL,
+            work_unit_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            root_repo_path TEXT NOT NULL,
+            baseline_json TEXT NOT NULL,
+            final_json TEXT,
+            archived_at TEXT,
+            archived_reason TEXT
+        )
+    "#).execute(db).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_workflow_git_archives_supervisor ON workflow_git_archives(supervisor_run_id, archived_at)")
+        .execute(db).await?;
+
+    sqlx::query(r#"
+        CREATE TABLE IF NOT EXISTS workflow_replay_deltas (
+            run_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL CHECK (sequence > 0),
+            attempt_id TEXT NOT NULL UNIQUE REFERENCES changeset_attempts(id) ON DELETE CASCADE,
+            from_tree TEXT NOT NULL,
+            before_tree TEXT NOT NULL,
+            after_tree TEXT NOT NULL,
+            gap_patch BLOB NOT NULL,
+            effective_patch BLOB NOT NULL,
+            PRIMARY KEY (run_id, sequence)
+        )
+    "#).execute(db).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_changeset_attempts_run ON changeset_attempts(run_id)").execute(db).await?;
+
+    sqlx::query(r#"
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_supervisor_active_reconstruction
+        ON supervisor_work_units (
+            supervisor_run_id,
+            json_extract(context_json, '$.reconstructed_from_run_id')
+        )
+        WHERE archived_at IS NULL
+          AND kind = 'manual'
+          AND json_extract(context_json, '$.reconstructed_from_run_id') IS NOT NULL
+    "#).execute(db).await?;
+
     sqlx::query("DROP TABLE IF EXISTS supervisor_integration_patches")
         .execute(db)
         .await?;

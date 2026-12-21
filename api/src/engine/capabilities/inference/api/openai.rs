@@ -185,14 +185,14 @@ impl OpenAiClient {
     }
 }
 
-pub async fn list_models() -> Result<Vec<String>> {
-    OpenAiClient::new().list_models().await
-}
-
 #[async_trait]
 impl ApiProviderAdapter for OpenAiProvider {
     fn name(&self) -> &'static str {
         "openai"
+    }
+
+    async fn list_models(&self, _config: &ApiConfig) -> Result<Vec<String>> {
+        OpenAiClient::new().list_models().await
     }
 
     async fn create_session(

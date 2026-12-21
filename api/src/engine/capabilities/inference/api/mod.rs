@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod openai;
+pub mod truefoundry;
 
 use std::fs;
 
@@ -25,6 +26,8 @@ pub struct ApiProviderExecution {
 #[async_trait]
 pub trait ApiProviderAdapter: Send + Sync {
     fn name(&self) -> &'static str;
+
+    async fn list_models(&self, config: &ApiConfig) -> Result<Vec<String>>;
 
     async fn create_session(
         &self,
@@ -147,7 +150,7 @@ impl InferenceTransportAdapter for ApiInferenceTransport {
 }
 
 async fn execute(
-    _ctx: &CapabilityContext<'_>,
+    ctx: &CapabilityContext<'_>,
     route: &ResolvedInferenceRoute,
     session: Option<&InferenceSession>,
     input: &ModelInput,
@@ -174,13 +177,21 @@ async fn execute(
         }
     }
 
-    let execution = match session {
-        Some(session) => {
-            let state = nested_provider_state(&session.transport_state, adapter.name());
-            adapter.continue_session(config, state, input).await?
-        }
-        None => adapter.create_session(config, input).await?,
-    };
+    let timeout_seconds = super::stage_support::inference_timeout_seconds(ctx.step, ctx.local_state)?;
+    let execution = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_seconds),
+        async {
+            match session {
+                Some(session) => {
+                    let state = nested_provider_state(&session.transport_state, adapter.name());
+                    adapter.continue_session(config, state, input).await
+                }
+                None => adapter.create_session(config, input).await,
+            }
+        },
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Inference timed out after {} seconds", timeout_seconds))??;
 
     Ok(InferenceTransportExecution {
         text: execution.text,
@@ -197,10 +208,11 @@ async fn execute(
     })
 }
 
-fn provider_adapter(provider: &str) -> Result<&'static dyn ApiProviderAdapter> {
+pub fn provider_adapter(provider: &str) -> Result<&'static dyn ApiProviderAdapter> {
     match provider {
         "openai" => Ok(&openai::OPENAI_PROVIDER),
         "anthropic" => Ok(&anthropic::ANTHROPIC_PROVIDER),
+        "truefoundry" => Ok(&truefoundry::TRUEFOUNDRY_PROVIDER),
         other => bail!("unsupported API inference provider '{}'", other),
     }
 }

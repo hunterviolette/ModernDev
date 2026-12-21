@@ -725,8 +725,10 @@ body,
 .mdev-workflow-events-panel .mdev-replay-capability .mdev-live-capability-summary {
   display: flex;
   flex-direction: column;
+  flex: 0 1 auto;
   gap: 0.1875rem;
   min-width: 0;
+  min-height: 0;
 }
 
 .mdev-workflow-events-panel .mdev-replay-capability .mdev-live-capability-badges {
@@ -820,6 +822,10 @@ body,
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
+  }
+
+  .mdev-workflow-events-panel .mdev-replay-capability .mdev-live-capability-summary {
+    flex: 1 1 180px;
   }
 
   .mdev-workflow-events-panel .mdev-replay-capability .mdev-live-capability-time {

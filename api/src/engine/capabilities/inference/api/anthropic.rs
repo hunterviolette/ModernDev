@@ -52,6 +52,25 @@ impl AnthropicClient {
         }
     }
 
+    async fn list_models(&self) -> Result<Vec<String>> {
+        let api_key = self.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty())
+            .ok_or_else(|| anyhow!("ANTHROPIC_API_KEY is not set"))?;
+        let response = self.http
+            .get(format!("{}/v1/models", self.base_url))
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .send().await.context("Anthropic model discovery request failed")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            bail!("Anthropic model discovery returned {}: {}", status, body);
+        }
+        let value: Value = response.json().await.context("invalid Anthropic models response")?;
+        Ok(value.get("data").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|model| model.get("id").and_then(Value::as_str))
+            .map(str::to_string).collect())
+    }
+
     async fn message(
         &self,
         config: &ApiConfig,
@@ -116,6 +135,10 @@ impl AnthropicClient {
 impl ApiProviderAdapter for AnthropicProvider {
     fn name(&self) -> &'static str {
         "anthropic"
+    }
+
+    async fn list_models(&self, config: &ApiConfig) -> Result<Vec<String>> {
+        AnthropicClient::new(config).list_models().await
     }
 
     async fn create_session(
